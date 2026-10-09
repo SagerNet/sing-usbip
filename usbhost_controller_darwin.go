@@ -17,11 +17,12 @@ import (
 )
 
 const (
-	ciStatusSuccess     = 1
-	ciStatusNoResources = 6
-	// the completion status the SDK requires for transfers retired by an
-	// EndpointPause command rather than by actual completion.
-	ciStatusEndpointStopped = 7
+	ciStatusSuccess         = int(C.IOUSBHostCIMessageStatusSuccess)
+	ciStatusOffline         = int(C.IOUSBHostCIMessageStatusOffline)
+	ciStatusNotPermitted    = int(C.IOUSBHostCIMessageStatusNotPermitted)
+	ciStatusNoResources     = int(C.IOUSBHostCIMessageStatusNoResources)
+	ciStatusEndpointStopped = int(C.IOUSBHostCIMessageStatusEndpointStopped)
+	ciStatusError           = int(C.IOUSBHostCIMessageStatusError)
 
 	ciMsgControllerPowerOn     = 0x10
 	ciMsgControllerPowerOff    = 0x11
@@ -182,6 +183,19 @@ func (s *darwinUSBHostEndpointSM) Close() {
 	s.handle = nil
 }
 
+func (s *darwinUSBHostEndpointSM) inspect(message darwinCIMessage) error {
+	cMessage := message.c()
+	var errorPtr *C.char
+	if !bool(C.box_usbhost_endpoint_sm_inspect(s.handle, &cMessage, &errorPtr)) {
+		return darwinCError(errorPtr)
+	}
+	return nil
+}
+
+func (s *darwinUSBHostEndpointSM) halted() bool {
+	return bool(C.box_usbhost_endpoint_sm_halted(s.handle))
+}
+
 func (s *darwinUSBHostEndpointSM) respond(message darwinCIMessage, status int) error {
 	cMessage := message.c()
 	var errorPtr *C.char
@@ -311,24 +325,24 @@ func box_usbip_darwin_controller_exception(ref C.uintptr_t, code C.uintptr_t) {
 
 func darwinUSBIPStatusToCIStatus(status int32) int {
 	if status == 0 {
-		return int(C.IOUSBHostCIMessageStatusSuccess)
+		return ciStatusSuccess
 	}
 	switch status {
 	case usbipStatusEPIPE:
 		return int(C.IOUSBHostCIMessageStatusStallError)
 	case usbipStatusENODEV, usbipStatusECONNRESET:
-		return int(C.IOUSBHostCIMessageStatusOffline)
+		return ciStatusOffline
 	case usbipStatusETIMEDOUT:
 		return int(C.IOUSBHostCIMessageStatusTimeout)
 	case usbipStatusENOMEM:
-		return int(C.IOUSBHostCIMessageStatusNoResources)
+		return ciStatusNoResources
 	case usbipStatusEINVAL:
 		return int(C.IOUSBHostCIMessageStatusBadArgument)
 	case usbipStatusEPERM:
-		return int(C.IOUSBHostCIMessageStatusNotPermitted)
+		return ciStatusNotPermitted
 	case usbipStatusEOVERFLOW:
 		return int(C.IOUSBHostCIMessageStatusOverrunError)
 	default:
-		return int(C.IOUSBHostCIMessageStatusError)
+		return ciStatusError
 	}
 }

@@ -31,12 +31,12 @@ type darwinEndpoint struct {
 	interval     int32
 	key          darwinEndpointKey
 
-	commandCh  chan darwinCIMessage
-	doorbellCh chan uint32
+	events     chan darwinControllerEvent
 	workerDone chan struct{}
 
-	setup    [8]byte
-	setupSet bool
+	setup         [8]byte
+	setupSet      bool
+	pausedControl uintptr
 }
 
 type pendingTransfer struct {
@@ -61,8 +61,7 @@ func newDarwinEndpoint(ctx context.Context, logger logger.ContextLogger, stateMa
 		speed:        speed,
 		interval:     interval,
 		key:          key,
-		commandCh:    make(chan darwinCIMessage, 4),
-		doorbellCh:   make(chan uint32, 16),
+		events:       make(chan darwinControllerEvent, 16),
 		workerDone:   make(chan struct{}),
 	}
 	go e.worker()
@@ -71,14 +70,14 @@ func newDarwinEndpoint(ctx context.Context, logger logger.ContextLogger, stateMa
 
 func (e *darwinEndpoint) Command(message darwinCIMessage) {
 	select {
-	case e.commandCh <- message:
+	case e.events <- darwinControllerEvent{command: &message}:
 	case <-e.ctx.Done():
 	}
 }
 
 func (e *darwinEndpoint) EnqueueDoorbell(doorbell uint32) {
 	select {
-	case e.doorbellCh <- doorbell:
+	case e.events <- darwinControllerEvent{doorbell: doorbell}:
 	case <-e.ctx.Done():
 	default:
 		e.logger.Debug("endpoint doorbell queue overflow ", e.key.device, ".", e.key.endpoint)
@@ -103,28 +102,10 @@ func (e *darwinEndpoint) worker() {
 	var previousNoResponse unsafe.Pointer
 
 	for {
+		var done <-chan struct{}
 		if pending != nil {
-			select {
-			case <-e.ctx.Done():
-				e.abortPending(pending, false)
-				return
-			case message := <-e.commandCh:
-				e.abortPending(pending, true)
-				pending = nil
-				if e.handleCommand(message) {
-					return
-				}
-				pendingDoorbell = false
-				previousNoResponse = nil
-			case <-pending.transaction.Done():
-				e.finalizePending(pending)
-				pending = nil
-				pendingDoorbell = true
-			}
-			continue
-		}
-
-		if pendingDoorbell {
+			done = pending.transaction.Done()
+		} else if pendingDoorbell {
 			transfer := e.stateMachine.currentTransfer()
 			if transfer.ptr == nil || !transfer.message.valid() {
 				pendingDoorbell = false
@@ -146,99 +127,102 @@ func (e *darwinEndpoint) worker() {
 
 		select {
 		case <-e.ctx.Done():
-			return
-		case message := <-e.commandCh:
-			if e.handleCommand(message) {
-				return
+			if pending != nil {
+				_ = pending.transaction.Cancel()
+				e.finalizePending(pending, nil)
 			}
-		case doorbell := <-e.doorbellCh:
-			err := e.stateMachine.processDoorbell(doorbell)
-			if err != nil {
-				e.logger.Debug("process doorbell: ", err)
+			return
+		case <-done:
+			e.finalizePending(pending, nil)
+			pending = nil
+			pendingDoorbell = true
+		case event := <-e.events:
+			if event.command == nil {
+				err := e.stateMachine.processDoorbell(event.doorbell)
+				if err != nil {
+					e.logger.Debug("process doorbell: ", err)
+					continue
+				}
+				pendingDoorbell = true
 				continue
 			}
-			pendingDoorbell = true
+			if e.handleCommand(event.command, pending) {
+				pending = nil
+				pendingDoorbell = false
+				previousNoResponse = nil
+			}
+			if event.command.messageType() == ciMsgEndpointDestroy {
+				return
+			}
 		}
 	}
 }
 
-func (e *darwinEndpoint) handleCommand(message darwinCIMessage) bool {
+func (e *darwinEndpoint) handleCommand(message *darwinCIMessage, pending *pendingTransfer) bool {
+	inspectErr := e.stateMachine.inspect(*message)
+	if inspectErr != nil {
+		e.logger.Debug("inspect endpoint command: ", inspectErr)
+	} else if pending != nil {
+		_ = pending.transaction.Cancel()
+		e.finalizePending(pending, message)
+	}
+
+	status := ciStatusSuccess
 	var updatedInterval int32
 	var hasUpdatedInterval bool
-	if message.messageType() == ciMsgEndpointUpdate {
+	switch {
+	case inspectErr != nil || message.messageType() == ciMsgEndpointPause && e.stateMachine.halted():
+		status = ciStatusNotPermitted
+	case message.messageType() == ciMsgEndpointReset:
+		e.setupSet = false
+		e.pausedControl = 0
+	case message.messageType() == ciMsgEndpointUpdate:
 		if transferType, bInterval, ok := message.endpointDescriptor(); ok {
 			updatedInterval = usbipEndpointInterval(e.speed, transferType, bInterval)
 			hasUpdatedInterval = true
 		}
 	}
-	err := e.stateMachine.respond(message, ciStatusSuccess)
+	err := e.stateMachine.respond(*message, status)
 	if err != nil {
 		e.logger.Debug("respond endpoint command: ", err)
 	} else if hasUpdatedInterval {
 		e.interval = updatedInterval
 	}
-	return message.messageType() == ciMsgEndpointDestroy
+	return inspectErr == nil
 }
 
-// A transfer retired by a driver command (EndpointPause and its follow-ups)
-// must complete with EndpointStopped: any other non-success status transitions
-// the endpoint to Halted.
-func (e *darwinEndpoint) abortPending(pending *pendingTransfer, retiredByCommand bool) {
-	_ = pending.transaction.Cancel()
-	select {
-	case <-pending.transaction.Done():
-	case <-e.peer.Done():
-	}
-	if !retiredByCommand {
-		e.finalizePending(pending)
-		return
-	}
-	_, err := pending.transaction.Wait()
-	if err == nil {
-		e.finalizePending(pending)
-		return
-	}
-	if pending.noResponse {
-		return
-	}
-	if errors.Is(err, ErrCanceled) && pending.transfer.message.messageType() == ciMsgStatusTransfer {
-		// EndpointStopped leaves the current descriptor in place. A resumed
-		// no-data control request still needs its original setup packet.
-		e.setupSet = true
-	}
-	completeErr := e.stateMachine.complete(pending.transfer, ciStatusEndpointStopped, 0)
-	if completeErr != nil {
-		e.logger.Debug("complete stopped transfer: ", completeErr)
-		e.cancel()
-	}
-}
-
-func (e *darwinEndpoint) finalizePending(pending *pendingTransfer) {
+func (e *darwinEndpoint) finalizePending(pending *pendingTransfer, command *darwinCIMessage) {
 	response, err := pending.transaction.Wait()
-	var status int32
+	var status int
 	var length int
 	switch {
-	case errors.Is(err, ErrCanceled):
-		status = usbipStatusECONNRESET
-		length = 0
-	case errors.Is(err, ErrPeerClosed):
-		status = usbipStatusENODEV
-		length = 0
+	case command != nil && errors.Is(err, ErrCanceled):
+		if command.messageType() == ciMsgEndpointPause && e.key.endpoint == 0 {
+			e.pausedControl = uintptr(pending.transfer.ptr)
+			// AppleUSBUserHCI retires a stopped status stage, but the
+			// user-mode state machine resumes at the same descriptor.
+			if pending.transfer.message.messageType() == ciMsgStatusTransfer {
+				return
+			}
+		}
+		status = ciStatusEndpointStopped
+	case errors.Is(err, ErrCanceled), errors.Is(err, ErrPeerClosed):
+		status = ciStatusOffline
 	case err != nil:
-		status = usbipStatusEIO
-		length = 0
+		status = ciStatusError
 	default:
-		var acceptErr error
-		status, length, acceptErr = pending.accept(response)
+		usbStatus, actualLength, acceptErr := pending.accept(response)
 		if acceptErr != nil {
 			e.logger.Debug("RET_SUBMIT validation: ", acceptErr, " (request length ", pending.requestLen, ")")
 			e.cancel()
 		}
+		status = darwinUSBIPStatusToCIStatus(usbStatus)
+		length = actualLength
 	}
 	if pending.noResponse {
 		return
 	}
-	completeErr := e.stateMachine.complete(pending.transfer, darwinUSBIPStatusToCIStatus(status), length)
+	completeErr := e.stateMachine.complete(pending.transfer, status, length)
 	if completeErr != nil {
 		e.logger.Debug("complete transfer: ", completeErr)
 		e.cancel()
@@ -289,6 +273,10 @@ func (p *pendingTransfer) accept(response SubmitResponse) (int32, int, error) {
 }
 
 func (e *darwinEndpoint) startTransfer(transfer darwinCITransfer, noResponse bool) *pendingTransfer {
+	if e.pausedControl != 0 {
+		e.setupSet = e.pausedControl == uintptr(transfer.ptr)
+		e.pausedControl = 0
+	}
 	message := transfer.message
 	switch message.messageType() {
 	case ciMsgSetupTransfer:

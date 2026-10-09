@@ -284,13 +284,23 @@ void box_usbhost_endpoint_sm_destroy(box_usbhost_endpoint_sm_t *endpoint) {
 	free(endpoint);
 }
 
-bool box_usbhost_endpoint_sm_respond(box_usbhost_endpoint_sm_t *endpoint, const IOUSBHostCIMessage *command, int status, char **error_out) {
+bool box_usbhost_endpoint_sm_inspect(box_usbhost_endpoint_sm_t *endpoint, const IOUSBHostCIMessage *command, char **error_out) {
 	IOUSBHostCIEndpointStateMachine *state_machine = box_endpoint_sm(endpoint);
 	NSError *error = nil;
 	if (![state_machine inspectCommand:command error:&error]) {
 		box_set_error_from_nserror(error_out, @"IOUSBHostCIEndpointStateMachine inspectCommand", error);
 		return false;
 	}
+	return true;
+}
+
+bool box_usbhost_endpoint_sm_halted(box_usbhost_endpoint_sm_t *endpoint) {
+	return box_endpoint_sm(endpoint).endpointState == IOUSBHostCIEndpointStateHalted;
+}
+
+bool box_usbhost_endpoint_sm_respond(box_usbhost_endpoint_sm_t *endpoint, const IOUSBHostCIMessage *command, int status, char **error_out) {
+	IOUSBHostCIEndpointStateMachine *state_machine = box_endpoint_sm(endpoint);
+	NSError *error = nil;
 	BOOL ok = [state_machine respondToCommand:command status:(IOUSBHostCIMessageStatus)status error:&error];
 	if (!ok) {
 		box_set_error_from_nserror(error_out, @"IOUSBHostCIEndpointStateMachine respondToCommand", error);
@@ -310,7 +320,7 @@ bool box_usbhost_endpoint_sm_process_doorbell(box_usbhost_endpoint_sm_t *endpoin
 
 const IOUSBHostCIMessage *box_usbhost_endpoint_sm_current_transfer(box_usbhost_endpoint_sm_t *endpoint) {
 	IOUSBHostCIEndpointStateMachine *state_machine = box_endpoint_sm(endpoint);
-	return state_machine.currentTransferMessage;
+	return state_machine.endpointState == IOUSBHostCIEndpointStateActive ? state_machine.currentTransferMessage : NULL;
 }
 
 bool box_usbhost_endpoint_sm_complete(box_usbhost_endpoint_sm_t *endpoint, const IOUSBHostCIMessage *message, int status, size_t transfer_length, char **error_out) {
