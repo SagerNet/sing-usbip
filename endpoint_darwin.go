@@ -5,6 +5,7 @@ package usbip
 import (
 	"context"
 	"errors"
+	"time"
 	"unsafe"
 
 	E "github.com/sagernet/sing/common/exceptions"
@@ -30,6 +31,14 @@ type darwinEndpoint struct {
 
 	setup    [8]byte
 	setupSet bool
+
+	// interval is the URB interval for interrupt and isochronous
+	// transfers, in the units Linux's usb_submit_urb expects (frames for
+	// full/low-speed interrupt endpoints, microframes or frames as 2^(n-1)
+	// otherwise). usbip-host copies it into the URB as is, and an interrupt
+	// or isochronous URB with interval 0 fails with -EINVAL, which tears the
+	// whole USB/IP session down.
+	interval int32
 }
 
 type pendingTransfer struct {
@@ -41,7 +50,7 @@ type pendingTransfer struct {
 	noResponse  bool
 }
 
-func newDarwinEndpoint(ctx context.Context, logger logger.ContextLogger, stateMachine *darwinUSBHostEndpointSM, peer *UsbIpPeer, currentFrame func() uint64, devID uint32, key darwinEndpointKey) *darwinEndpoint {
+func newDarwinEndpoint(ctx context.Context, logger logger.ContextLogger, stateMachine *darwinUSBHostEndpointSM, peer *UsbIpPeer, currentFrame func() uint64, devID uint32, key darwinEndpointKey, interval int32) *darwinEndpoint {
 	ctx, cancel := context.WithCancel(ctx)
 	e := &darwinEndpoint{
 		ctx:          ctx,
@@ -52,6 +61,7 @@ func newDarwinEndpoint(ctx context.Context, logger logger.ContextLogger, stateMa
 		currentFrame: currentFrame,
 		devID:        devID,
 		key:          key,
+		interval:     interval,
 		commandCh:    make(chan darwinCIMessage, 4),
 		doorbellCh:   make(chan uint32, 16),
 		workerDone:   make(chan struct{}),
@@ -100,7 +110,20 @@ func (e *darwinEndpoint) worker() {
 				e.abortPending(pending, false)
 				return
 			case message := <-e.commandCh:
-				e.abortPending(pending, true)
+				// The transfer is in flight on the USB/IP peer, which takes
+				// milliseconds where a local controller takes microseconds, so
+				// a command (EndpointPause) often lands just before it would
+				// have completed. Let it finish first: completing it normally
+				// is what a local controller would have done. Retiring it with
+				// EndpointStopped leaves the kernel resuming the same transfer
+				// message, and completing that message again is rejected as
+				// malformed (AppleUSBUserHCIRequest::update), which takes the
+				// whole controller down.
+				if e.waitPending(pending, commandGrace) {
+					e.finalizePending(pending)
+				} else {
+					e.abortPending(pending, true)
+				}
 				pending = nil
 				if e.handleCommand(message) {
 					return
@@ -150,6 +173,22 @@ func (e *darwinEndpoint) worker() {
 			}
 			pendingDoorbell = true
 		}
+	}
+}
+
+// commandGrace is how long a command waits for the transfer in flight.
+const commandGrace = 200 * time.Millisecond
+
+func (e *darwinEndpoint) waitPending(pending *pendingTransfer, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-pending.transaction.Done():
+		return true
+	case <-timer.C:
+		return false
+	case <-e.ctx.Done():
+		return false
 	}
 }
 
@@ -396,6 +435,7 @@ func (e *darwinEndpoint) startNormalTransfer(transfer darwinCITransfer, message 
 		},
 		TransferBufferLength: int32(length),
 		NumberOfPackets:      nonIsoPacketCount,
+		Interval:             e.interval,
 		Buffer:               buffer,
 	})
 	if err != nil {
@@ -434,6 +474,7 @@ func (e *darwinEndpoint) startIsoTransfer(transfer darwinCITransfer, message dar
 		},
 		TransferBufferLength: int32(length),
 		NumberOfPackets:      1,
+		Interval:             e.interval,
 		Buffer:               buffer,
 		IsoPackets: []IsoPacketDescriptor{{
 			Offset: 0,
@@ -464,4 +505,40 @@ func bytesFromUnsafe(ptr unsafe.Pointer, length int) []byte {
 	out := make([]byte, length)
 	copy(out, unsafe.Slice((*byte)(ptr), length))
 	return out
+}
+
+// darwinEndpointInterval reads the endpoint descriptor an EndpointCreate
+// command points at (data1: the descriptor itself, or a synthetic
+// configuration descriptor holding it) and returns the URB interval for
+// interrupt and isochronous endpoints; 0 for control and bulk.
+func darwinEndpointInterval(descriptor unsafe.Pointer, speed uint32) int32 {
+	if descriptor == nil {
+		return 0
+	}
+	head := unsafe.Slice((*byte)(descriptor), 4)
+	var ep []byte
+	switch head[1] {
+	case 5: // endpoint
+		ep = unsafe.Slice((*byte)(descriptor), 7)
+	case 2: // synthetic configuration descriptor: find the endpoint in it
+		total := int(head[2]) | int(head[3])<<8
+		all := unsafe.Slice((*byte)(descriptor), total)
+		for i := 0; i+2 <= total && all[i] != 0; i += int(all[i]) {
+			if all[i+1] == 5 && i+7 <= total {
+				ep = all[i : i+7]
+				break
+			}
+		}
+	}
+	if len(ep) < 7 {
+		return 0
+	}
+	attributes, bInterval := ep[3]&3, int32(ep[6])
+	switch {
+	case attributes == 3 && (speed == SpeedLow || speed == SpeedFull):
+		return max(bInterval, 1)
+	case attributes == 1 || attributes == 3:
+		return 1 << (min(max(bInterval, 1), 16) - 1)
+	}
+	return 0
 }
