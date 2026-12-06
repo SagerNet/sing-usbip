@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"github.com/sagernet/sing/common/logger"
 )
@@ -247,7 +248,8 @@ func (c *darwinVirtualController) handleEndpointCreate(message darwinCIMessage) 
 		return err
 	}
 	key := darwinEndpointKey{device: message.deviceAddress(), endpoint: message.endpointAddress()}
-	endpoint := newDarwinEndpoint(c.ctx, c.logger, stateMachine, c.peer, c.CurrentFrame, c.info.DevID(), key)
+	interval := darwinEndpointInterval(unsafe.Pointer(uintptr(message.data1)), c.info.Speed)
+	endpoint := newDarwinEndpoint(c.ctx, c.logger, stateMachine, c.peer, c.CurrentFrame, c.info.DevID(), key, interval)
 	c.endpoints[key] = endpoint
 	return stateMachine.respond(message, ciStatusSuccess)
 }
