@@ -13,6 +13,13 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+const (
+	usbEndpointTransferControl     uint8 = 0
+	usbEndpointTransferIsochronous uint8 = 1
+	usbEndpointTransferBulk        uint8 = 2
+	usbEndpointTransferInterrupt   uint8 = 3
+)
+
 type darwinEndpoint struct {
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -22,6 +29,8 @@ type darwinEndpoint struct {
 	peer         *UsbIpPeer
 	currentFrame func() uint64
 	devID        uint32
+	speed        uint32
+	interval     int32
 	key          darwinEndpointKey
 
 	commandCh  chan darwinCIMessage
@@ -41,7 +50,7 @@ type pendingTransfer struct {
 	noResponse  bool
 }
 
-func newDarwinEndpoint(ctx context.Context, logger logger.ContextLogger, stateMachine *darwinUSBHostEndpointSM, peer *UsbIpPeer, currentFrame func() uint64, devID uint32, key darwinEndpointKey) *darwinEndpoint {
+func newDarwinEndpoint(ctx context.Context, logger logger.ContextLogger, stateMachine *darwinUSBHostEndpointSM, peer *UsbIpPeer, currentFrame func() uint64, devID uint32, speed uint32, interval int32, key darwinEndpointKey) *darwinEndpoint {
 	ctx, cancel := context.WithCancel(ctx)
 	e := &darwinEndpoint{
 		ctx:          ctx,
@@ -51,6 +60,8 @@ func newDarwinEndpoint(ctx context.Context, logger logger.ContextLogger, stateMa
 		peer:         peer,
 		currentFrame: currentFrame,
 		devID:        devID,
+		speed:        speed,
+		interval:     interval,
 		key:          key,
 		commandCh:    make(chan darwinCIMessage, 4),
 		doorbellCh:   make(chan uint32, 16),
@@ -154,9 +165,19 @@ func (e *darwinEndpoint) worker() {
 }
 
 func (e *darwinEndpoint) handleCommand(message darwinCIMessage) bool {
+	var updatedInterval int32
+	var hasUpdatedInterval bool
+	if message.messageType() == ciMsgEndpointUpdate {
+		if transferType, bInterval, ok := message.endpointDescriptor(); ok {
+			updatedInterval = usbipEndpointInterval(e.speed, transferType, bInterval)
+			hasUpdatedInterval = true
+		}
+	}
 	err := e.stateMachine.respond(message, ciStatusSuccess)
 	if err != nil {
 		e.logger.Debug("respond endpoint command: ", err)
+	} else if hasUpdatedInterval {
+		e.interval = updatedInterval
 	}
 	return message.messageType() == ciMsgEndpointDestroy
 }
@@ -396,6 +417,7 @@ func (e *darwinEndpoint) startNormalTransfer(transfer darwinCITransfer, message 
 		},
 		TransferBufferLength: int32(length),
 		NumberOfPackets:      nonIsoPacketCount,
+		Interval:             e.interval,
 		Buffer:               buffer,
 	})
 	if err != nil {
@@ -434,6 +456,7 @@ func (e *darwinEndpoint) startIsoTransfer(transfer darwinCITransfer, message dar
 		},
 		TransferBufferLength: int32(length),
 		NumberOfPackets:      1,
+		Interval:             e.interval,
 		Buffer:               buffer,
 		IsoPackets: []IsoPacketDescriptor{{
 			Offset: 0,
@@ -454,6 +477,28 @@ func (e *darwinEndpoint) startIsoTransfer(transfer darwinCITransfer, message dar
 		requestLen:  length,
 		bufferPtr:   message.bufferPointer(),
 		noResponse:  noResponse,
+	}
+}
+
+func usbipEndpointInterval(speed uint32, transferType uint8, bInterval uint8) int32 {
+	switch transferType {
+	case usbEndpointTransferInterrupt:
+		if speed != SpeedHigh && speed != SpeedSuper && speed != SpeedSuperPlus {
+			if bInterval == 0 {
+				return 1
+			}
+			return int32(bInterval)
+		}
+		fallthrough
+	case usbEndpointTransferIsochronous:
+		if bInterval < 1 {
+			bInterval = 1
+		} else if bInterval > 16 {
+			bInterval = 16
+		}
+		return int32(1) << (bInterval - 1)
+	default:
+		return 0
 	}
 }
 

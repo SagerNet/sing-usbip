@@ -101,6 +101,7 @@ uint32_t box_usbhost_ci_iso_length(const IOUSBHostCIMessage *message);
 void *box_usbhost_ci_iso_buffer(const IOUSBHostCIMessage *message);
 uint8_t box_usbhost_ci_iso_asap(const IOUSBHostCIMessage *message);
 uint8_t box_usbhost_ci_iso_frame(const IOUSBHostCIMessage *message);
+bool box_usbhost_ci_endpoint_descriptor(const IOUSBHostCIMessage *message, uint8_t *transfer_type_out, uint8_t *interval_out);
 uint64_t box_usbhost_now(void);
 
 void box_usbhost_free_error(char *error);

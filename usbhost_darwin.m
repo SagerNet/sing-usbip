@@ -1089,6 +1089,44 @@ uint8_t box_usbhost_ci_iso_frame(const IOUSBHostCIMessage *message) {
 	return message == NULL ? 0 : (uint8_t)((message->control & IOUSBHostCIIsochronousTransferControlFrameNumber) >> IOUSBHostCIIsochronousTransferControlFrameNumberPhase);
 }
 
+bool box_usbhost_ci_endpoint_descriptor(const IOUSBHostCIMessage *message, uint8_t *transfer_type_out, uint8_t *interval_out) {
+	if (message == NULL) {
+		return false;
+	}
+	IOUSBHostCIMessageType type = IOUSBHostCIMessageTypeFromMessage(message);
+	if (type != IOUSBHostCIMessageTypeEndpointCreate && type != IOUSBHostCIMessageTypeEndpointUpdate) {
+		return false;
+	}
+	const IOUSBDescriptorHeader *header = (const IOUSBDescriptorHeader *)(uintptr_t)message->data1;
+	if (header == NULL) {
+		return false;
+	}
+	const IOUSBEndpointDescriptor *endpoint = NULL;
+	if (header->bDescriptorType == kIOUSBDescriptorTypeEndpoint) {
+		if (header->bLength >= sizeof(IOUSBEndpointDescriptor)) {
+			endpoint = (const IOUSBEndpointDescriptor *)header;
+		}
+	} else if (header->bDescriptorType == kIOUSBDescriptorTypeConfiguration && header->bLength >= sizeof(IOUSBConfigurationDescriptor)) {
+		const IOUSBDescriptorHeader *found = IOUSBGetNextDescriptorWithType(
+			(const IOUSBConfigurationDescriptor *)header,
+			NULL,
+			kIOUSBDescriptorTypeEndpoint);
+		if (found != NULL && found->bLength >= sizeof(IOUSBEndpointDescriptor)) {
+			endpoint = (const IOUSBEndpointDescriptor *)found;
+		}
+	}
+	if (endpoint == NULL) {
+		return false;
+	}
+	if (transfer_type_out != NULL) {
+		*transfer_type_out = IOUSBGetEndpointType(endpoint);
+	}
+	if (interval_out != NULL) {
+		*interval_out = endpoint->bInterval;
+	}
+	return true;
+}
+
 uint64_t box_usbhost_now(void) {
 	return mach_absolute_time();
 }

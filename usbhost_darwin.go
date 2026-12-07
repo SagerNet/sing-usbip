@@ -368,6 +368,16 @@ func (m darwinCIMessage) bufferPointer() unsafe.Pointer {
 	return m.buffer
 }
 
+func (m darwinCIMessage) endpointDescriptor() (uint8, uint8, bool) {
+	cMessage := m.c()
+	var transferType C.uint8_t
+	var interval C.uint8_t
+	if !bool(C.box_usbhost_ci_endpoint_descriptor(&cMessage, &transferType, &interval)) {
+		return 0, 0, false
+	}
+	return uint8(transferType), uint8(interval), true
+}
+
 func darwinCIFrameTimestamp() uint64 {
 	return uint64(C.box_usbhost_now())
 }

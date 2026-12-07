@@ -246,8 +246,12 @@ func (c *darwinVirtualController) handleEndpointCreate(message darwinCIMessage) 
 	if err != nil {
 		return err
 	}
+	var interval int32
+	if transferType, bInterval, ok := message.endpointDescriptor(); ok {
+		interval = usbipEndpointInterval(c.info.Speed, transferType, bInterval)
+	}
 	key := darwinEndpointKey{device: message.deviceAddress(), endpoint: message.endpointAddress()}
-	endpoint := newDarwinEndpoint(c.ctx, c.logger, stateMachine, c.peer, c.CurrentFrame, c.info.DevID(), key)
+	endpoint := newDarwinEndpoint(c.ctx, c.logger, stateMachine, c.peer, c.CurrentFrame, c.info.DevID(), c.info.Speed, interval, key)
 	c.endpoints[key] = endpoint
 	return stateMachine.respond(message, ciStatusSuccess)
 }
