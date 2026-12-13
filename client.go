@@ -2,11 +2,9 @@ package usbip
 
 import (
 	"context"
-	"errors"
-	"fmt"
+	"slices"
 	"sync"
 
-	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
 )
@@ -18,16 +16,10 @@ type ClientService struct {
 	remote *RemoteClient
 	host   ImportHost
 
-	assignment      *clientAssignment
-	workerAccess    sync.Mutex
-	assignedWorkers []*clientAssignedWorker
-	allWorkers      map[string]*clientRemoteWorker
-
-	workerGroup sync.WaitGroup
-}
-
-type clientRemoteWorker struct {
-	cancel context.CancelFunc
+	matches      []DeviceMatch
+	workerAccess sync.Mutex
+	workers      map[string]struct{}
+	workerGroup  sync.WaitGroup
 }
 
 func NewClientService(ctx context.Context, options ClientOptions) (*ClientService, error) {
@@ -56,13 +48,13 @@ func NewClientService(ctx context.Context, options ClientOptions) (*ClientServic
 		return nil, err
 	}
 	return &ClientService{
-		ctx:        ctx,
-		cancel:     cancel,
-		logger:     serviceLogger,
-		remote:     remote,
-		host:       host,
-		assignment: newClientAssignment(options.Devices),
-		allWorkers: make(map[string]*clientRemoteWorker),
+		ctx:     ctx,
+		cancel:  cancel,
+		logger:  serviceLogger,
+		remote:  remote,
+		host:    host,
+		matches: options.Devices,
+		workers: make(map[string]struct{}),
 	}, nil
 }
 
@@ -71,127 +63,100 @@ func (c *ClientService) Start() error {
 	if err != nil {
 		return err
 	}
-	c.initializeWorkers()
 	err = c.remote.Start()
 	if err != nil {
+		_ = c.host.Close()
 		return err
 	}
-	c.workerGroup.Add(1)
-	go func() {
-		defer c.workerGroup.Done()
-		defer c.stopAllWorkers()
-		c.remote.SubscribeDevices(c.ctx, func(devices []ControlDeviceInfo, _ error) {
-			c.applyRemoteDeviceState(devices)
-		})
-	}()
+	c.workerGroup.Go(func() {
+		c.remote.SubscribeDevices(c.ctx, c.updateDevices)
+	})
 	return nil
 }
 
 func (c *ClientService) Close() error {
-	if c.cancel != nil {
-		c.cancel()
-	}
-	c.workerGroup.Wait()
+	c.cancel()
 	_ = c.remote.Close()
-	_ = c.host.Close()
-	return nil
+	c.workerGroup.Wait()
+	return c.host.Close()
 }
 
-func (c *ClientService) runBusIDLoop(ctx context.Context, busid, description string, expected DeviceMatch) {
-	for {
-		if ctx.Err() != nil {
-			return
-		}
-		c.assignment.SetActive(busid, true)
-		session, err := c.attemptAttach(ctx, busid, expected)
-		if err != nil {
-			c.assignment.SetActive(busid, false)
-			if ctx.Err() != nil {
-				return
-			}
-			c.logger.Error("attach ", description, " (", busid, "): ", err)
-			if !errors.Is(err, errDialFailed) && !c.shouldRetryBusID(ctx, busid) {
-				c.logger.Info("remote export ", busid, " disappeared; stopping import worker")
-				return
-			}
-			if !sleepCtx(ctx, clientReconnectDelay) {
-				return
-			}
+func (c *ClientService) wants(device ControlDeviceInfo) bool {
+	if device.BusID == "" || device.State != DeviceStateIdle {
+		return false
+	}
+	return len(c.matches) == 0 || slices.ContainsFunc(c.matches, func(pattern DeviceMatch) bool {
+		return matches(pattern, device.deviceKey())
+	})
+}
+
+// A standard DEVLIST omits devices in use, including our own imports.
+// Let the data session signal detach instead of cancelling on omission.
+func (c *ClientService) updateDevices(devices []ControlDeviceInfo, err error) {
+	if err != nil {
+		return
+	}
+	c.workerAccess.Lock()
+	defer c.workerAccess.Unlock()
+	for _, device := range devices {
+		busid := device.BusID
+		if _, started := c.workers[busid]; started || !c.wants(device) {
 			continue
 		}
-		c.logger.Info("attached ", busid, " through ", session.Description())
-		select {
-		case <-session.Done():
-			c.logger.Debug("import session for ", busid, " ended (", session.Description(), ")")
-		case <-ctx.Done():
+		c.workers[busid] = struct{}{}
+		c.workerGroup.Go(func() { c.runBusIDLoop(busid) })
+	}
+}
+
+func (c *ClientService) runBusIDLoop(busid string) {
+	for c.ctx.Err() == nil {
+		c.workerAccess.Lock()
+		devices, err := c.remote.DeviceSnapshot()
+		index := slices.IndexFunc(devices, func(device ControlDeviceInfo) bool { return device.BusID == busid })
+		if err != nil || index < 0 || !c.wants(devices[index]) {
+			delete(c.workers, busid)
+			c.workerAccess.Unlock()
+			return
+		}
+		c.workerAccess.Unlock()
+
+		session, err := c.attemptAttach(devices[index])
+		if err != nil {
+			if c.ctx.Err() != nil {
+				return
+			}
+			c.logger.Error("attach ", busid, ": ", err)
+		} else {
+			c.logger.Info("attached ", busid, " through ", session.Description())
+			select {
+			case <-session.Done():
+				c.logger.Debug("import session for ", busid, " ended (", session.Description(), ")")
+			case <-c.ctx.Done():
+			}
 			_ = session.Close()
-			<-session.Done()
 		}
-		_ = session.Close()
-		c.assignment.SetActive(busid, false)
-		if ctx.Err() != nil {
-			return
-		}
-		if !c.shouldRetryBusID(ctx, busid) {
-			c.logger.Info("remote export ", busid, " disappeared; stopping import worker")
-			return
-		}
-		if !sleepCtx(ctx, clientReconnectDelay) {
+		if !sleepCtx(c.ctx, clientReconnectDelay) {
 			return
 		}
 	}
 }
 
-func (c *ClientService) shouldRetryBusID(ctx context.Context, busid string) bool {
-	if c.assignment.Matched() {
-		return true
-	}
-	err := c.syncRemoteStateContext(ctx)
-	if err != nil {
-		c.logger.Warn("refresh remote exports after releasing ", busid, ": ", err)
-		return true
-	}
-	return c.assignment.IsRetryDesired(busid)
-}
-
-func (c *ClientService) attemptAttach(ctx context.Context, busid string, expected DeviceMatch) (AttachedSession, error) {
-	conn, info, err := c.remote.Import(ctx, busid)
+func (c *ClientService) attemptAttach(device ControlDeviceInfo) (AttachedSession, error) {
+	conn, info, err := c.remote.Import(c.ctx, device.BusID)
 	if err != nil {
 		return nil, err
 	}
-	err = c.verifyImportedDevice(busid, info, expected)
-	if err != nil {
+	// The standard import reply contains no serial. Validate the device
+	// instance against the same snapshot that matched the user's rules.
+	if info.IDVendor != device.VendorID || info.IDProduct != device.ProductID ||
+		info.BusNum != device.BusNum || info.DevNum != device.DevNum {
 		_ = conn.Close()
-		return nil, err
+		return nil, E.New("device at ", device.BusID, " changed during import")
 	}
-	session, err := c.host.Attach(ctx, info, conn)
+	session, err := c.host.Attach(c.ctx, info, conn)
 	if err != nil {
 		_ = conn.Close()
 		return nil, err
 	}
 	return session, nil
-}
-
-func (c *ClientService) verifyImportedDevice(busid string, info DeviceInfoTruncated, expected DeviceMatch) error {
-	key := DeviceKey{
-		BusID:     busid,
-		VendorID:  info.IDVendor,
-		ProductID: info.IDProduct,
-	}
-	device := common.Find(c.remote.Devices(), func(device ControlDeviceInfo) bool {
-		return device.BusID == busid
-	})
-	if device.BusID == busid && device.VendorID == key.VendorID && device.ProductID == key.ProductID {
-		key.Serial = device.Serial
-	}
-	adjusted := expected
-	if adjusted.Serial != "" && key.Serial == "" {
-		adjusted.Serial = ""
-	}
-	if !matches(adjusted, key) {
-		return E.New("imported device vid=", fmt.Sprintf("0x%04x", key.VendorID),
-			" pid=", fmt.Sprintf("0x%04x", key.ProductID),
-			" serial=", key.Serial, " does not match ", describeMatch(expected))
-	}
-	return nil
 }

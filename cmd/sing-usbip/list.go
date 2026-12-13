@@ -5,7 +5,6 @@ package main
 import (
 	"context"
 	"fmt"
-	"net"
 	"os"
 	"os/signal"
 	"slices"
@@ -15,15 +14,10 @@ import (
 	"time"
 
 	usbip "github.com/sagernet/sing-usbip"
-	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
 
 	"github.com/spf13/cobra"
-)
-
-const (
-	listDialTimeout     = 10 * time.Second
-	listExchangeTimeout = 30 * time.Second
 )
 
 var listCommand = &cobra.Command{
@@ -70,7 +64,9 @@ func listLocalDevices() error {
 }
 
 func listExportedDevices(ctx context.Context, remoteAddress M.Socksaddr) error {
-	entries, err := fetchControlEntries(ctx, remoteAddress)
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	entries, err := usbip.FetchDeviceEntries(ctx, N.SystemDialer, remoteAddress)
 	if err != nil {
 		return err
 	}
@@ -79,25 +75,6 @@ func listExportedDevices(ctx context.Context, remoteAddress M.Socksaddr) error {
 		return nil
 	}
 	return printDeviceEntries(entries)
-}
-
-func dialListServer(ctx context.Context, remoteAddress M.Socksaddr) (net.Conn, error) {
-	dialer := net.Dialer{Timeout: listDialTimeout}
-	conn, err := dialer.DialContext(ctx, "tcp", remoteAddress.String())
-	if err != nil {
-		return nil, E.Cause(err, "dial ", remoteAddress)
-	}
-	_ = conn.SetDeadline(time.Now().Add(listExchangeTimeout))
-	return conn, nil
-}
-
-func fetchControlEntries(ctx context.Context, remoteAddress M.Socksaddr) ([]usbip.DeviceEntry, error) {
-	conn, err := dialListServer(ctx, remoteAddress)
-	if err != nil {
-		return nil, err
-	}
-	defer conn.Close()
-	return usbip.FetchControlDeviceEntries(conn)
 }
 
 func printDeviceEntries(entries []usbip.DeviceEntry) error {

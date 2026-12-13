@@ -35,7 +35,6 @@ const (
 var (
 	errImmediateReconnect = E.New("usbip control reconnect")
 	errControlTransient   = E.New("usbip control transient")
-	errDialFailed         = E.New("dial server")
 )
 
 type ImportRejectedError struct {
@@ -69,6 +68,7 @@ type RemoteClient struct {
 	dialer     N.Dialer
 	serverAddr M.Socksaddr
 	done       chan struct{}
+	startOnce  sync.Once
 
 	stateAccess sync.Mutex
 	devices     []ControlDeviceInfo
@@ -108,12 +108,13 @@ func NewRemoteClient(ctx context.Context, options RemoteClientOptions) (*RemoteC
 }
 
 func (c *RemoteClient) Start() error {
-	go c.run()
-	return nil
+	c.startOnce.Do(func() { go c.run() })
+	return c.ctx.Err()
 }
 
 func (c *RemoteClient) Close() error {
 	c.cancel()
+	c.startOnce.Do(func() { close(c.done) })
 	<-c.done
 	return nil
 }
@@ -150,7 +151,10 @@ func (c *RemoteClient) SubscribeDevices(ctx context.Context, listener func(devic
 		delete(c.listeners, id)
 		c.listenerAccess.Unlock()
 	}()
-	<-ctx.Done()
+	select {
+	case <-ctx.Done():
+	case <-c.ctx.Done():
+	}
 }
 
 // Import performs the OP_REQ_IMPORT handshake for busid and returns the
@@ -223,6 +227,10 @@ func (c *RemoteClient) run() {
 		if time.Since(sessionStart) >= controlSessionHealthyDuration {
 			immediateStreak = 0
 		}
+		if err == nil {
+			immediate = true
+			continue
+		}
 		c.updateError(err)
 
 		if errors.Is(err, errControlTransient) {
@@ -252,12 +260,16 @@ func (c *RemoteClient) runSession() error {
 	}
 	entries, devListErr := fetchDevList(c.ctx, c.dialer, c.serverAddr)
 	if devListErr != nil {
-		return err
+		return E.Cause(errControlTransient, "fetch device list: ", devListErr)
 	}
-	c.logger.Info("server ", c.serverAddr, " does not support the control extension, polling device list")
+	c.logger.Debug("polling USB/IP device list on ", c.serverAddr)
+	retryControl := time.Now().Add(time.Minute)
 	c.updateDevices(controlDeviceInfoFromDevList(entries))
 	for {
 		if !sleepCtx(c.ctx, devListPollInterval) {
+			return nil
+		}
+		if !time.Now().Before(retryControl) {
 			return nil
 		}
 		entries, err = fetchDevList(c.ctx, c.dialer, c.serverAddr)
@@ -374,6 +386,24 @@ func controlHandshake(conn net.Conn) error {
 	return nil
 }
 
+// FetchDeviceEntries prefers the control snapshot, which also carries serial
+// numbers and product names. Standard servers require a fresh connection.
+func FetchDeviceEntries(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr) ([]DeviceEntry, error) {
+	conn, err := dialer.DialContext(ctx, N.NetworkTCP, serverAddr)
+	if err != nil {
+		return nil, err
+	}
+	stop := closeConnOnContextDone(ctx, conn)
+	_ = conn.SetDeadline(time.Now().Add(controlWriteTimeout))
+	entries, err := FetchControlDeviceEntries(conn)
+	stop()
+	_ = conn.Close()
+	if errors.Is(err, errControlTransient) && ctx.Err() == nil {
+		return fetchDevList(ctx, dialer, serverAddr)
+	}
+	return entries, err
+}
+
 func FetchControlDeviceEntries(conn net.Conn) ([]DeviceEntry, error) {
 	err := controlHandshake(conn)
 	if err != nil {
@@ -441,7 +471,7 @@ func fetchDevList(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr) 
 func importDevice(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, busid string) (net.Conn, DeviceInfoTruncated, error) {
 	conn, err := dialer.DialContext(ctx, N.NetworkTCP, serverAddr)
 	if err != nil {
-		return nil, DeviceInfoTruncated{}, E.Cause(errDialFailed, serverAddr.String(), ": ", err)
+		return nil, DeviceInfoTruncated{}, E.Cause(err, "dial ", serverAddr)
 	}
 	releaseConn := true
 	defer func() {
