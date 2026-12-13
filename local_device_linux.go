@@ -40,7 +40,7 @@ func OpenLocalDevice(id string, capture bool) (LocalDevice, error) {
 	if err != nil {
 		return nil, E.Cause(err, "open ", path)
 	}
-	claimed, err := claimInterfaces(fd, int(found.NumInterfaces), capture)
+	engine, err := newUsbfsEngine(fd, *found, capture)
 	if err != nil {
 		_ = unix.Close(fd)
 		return nil, err
@@ -53,7 +53,7 @@ func OpenLocalDevice(id string, capture bool) (LocalDevice, error) {
 			Serial:     found.Serial,
 			Product:    found.Product,
 		},
-		engine: newUsbfsEngine(fd, claimed),
+		engine: engine,
 	}, nil
 }
 

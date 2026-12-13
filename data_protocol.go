@@ -21,11 +21,13 @@ const (
 	isoPacketDescriptorWireSize  = 16
 	maxUSBIPTransferBufferLength = 16 << 20
 	// matches Linux drivers/usb/usbip/usbip_common.h USBIP_MAX_ISO_PACKETS
-	maxUSBIPIsoPackets       = 1024
-	nonIsoPacketCount        = -1
-	usbipTransferFlagIsoASAP = 0x0002
-	usbipStatusEIO           = -5
-	usbipStatusECONNRESET    = -104
+	maxUSBIPIsoPackets          = 1024
+	nonIsoPacketCount           = -1
+	usbipTransferFlagShortNotOK = 0x0001
+	usbipTransferFlagIsoASAP    = 0x0002
+	usbipTransferFlagZeroPacket = 0x0040
+	usbipStatusEIO              = -5
+	usbipStatusECONNRESET       = -104
 )
 
 type DataHeader struct {
