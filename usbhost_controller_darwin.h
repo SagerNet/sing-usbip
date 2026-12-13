@@ -43,3 +43,4 @@ uint64_t box_usbhost_now(void);
 
 extern void box_usbip_darwin_controller_command(uintptr_t ref, IOUSBHostCIMessage message);
 extern void box_usbip_darwin_controller_doorbell(uintptr_t ref, uint32_t doorbell);
+extern void box_usbip_darwin_controller_exception(uintptr_t ref, uintptr_t code);

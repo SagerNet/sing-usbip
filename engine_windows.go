@@ -298,8 +298,7 @@ func flagsFromCommand(transferFlags int32, usbipDir uint32) vboxusb.TransferFlag
 	if usbipDir != USBIPDirIn {
 		return vboxusb.TransferFlagNone
 	}
-	const usbipShortNotOK int32 = 0x00000001
-	if transferFlags&usbipShortNotOK != 0 {
+	if transferFlags&usbipTransferFlagShortNotOK != 0 {
 		return vboxusb.TransferFlagNone
 	}
 	return vboxusb.TransferFlagShortOK
@@ -320,13 +319,13 @@ func vboxusbStatusToUSBIP(code vboxusb.URBError) int32 {
 	case vboxusb.URBOK:
 		return 0
 	case vboxusb.URBStall:
-		return -32 // EPIPE
+		return usbipStatusEPIPE
 	case vboxusb.URBDeviceNotResponding:
-		return -19 // ENODEV
+		return usbipStatusENODEV
 	case vboxusb.URBCRCError, vboxusb.URBNACError:
-		return -71 // EPROTO
+		return usbipStatusEPROTO
 	case vboxusb.URBUnderrun, vboxusb.URBOverrun:
-		return -75 // EOVERFLOW
+		return usbipStatusEOVERFLOW
 	default:
 		return usbipStatusEIO
 	}

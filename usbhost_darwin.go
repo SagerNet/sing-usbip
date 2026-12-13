@@ -20,8 +20,6 @@ import (
 	"unsafe"
 
 	E "github.com/sagernet/sing/common/exceptions"
-
-	"golang.org/x/sys/unix"
 )
 
 // destroyC MUST synchronously drain the C-side queue before returning; only
@@ -152,12 +150,12 @@ func (d *darwinUSBHostDevice) control(setup [8]byte, buffer []byte) (int32, int3
 	}
 	setupPtr := (*C.uint8_t)(unsafe.Pointer(&setup[0]))
 	if !bool(C.box_usbhost_device_control(d.handle, setupPtr, dataPtr, C.size_t(len(buffer)), &actual, &status, &errorPtr)) {
-		return -int32(unix.EIO), 0, nil, darwinCError(errorPtr)
+		return usbipStatusEIO, 0, nil, darwinCError(errorPtr)
 	}
 	return darwinIOReturnToUSBIPStatus(int32(status)), int32(actual), buffer, nil
 }
 
-func (d *darwinUSBHostDevice) io(endpoint uint8, buffer []byte) (int32, int32, []byte, error) {
+func (d *darwinUSBHostDevice) io(endpoint uint8, buffer []byte, zeroPacket bool) (int32, int32, []byte, error) {
 	var actual C.size_t
 	var status C.int32_t
 	var errorPtr *C.char
@@ -165,8 +163,8 @@ func (d *darwinUSBHostDevice) io(endpoint uint8, buffer []byte) (int32, int32, [
 	if len(buffer) > 0 {
 		dataPtr = (*C.uint8_t)(unsafe.Pointer(&buffer[0]))
 	}
-	if !bool(C.box_usbhost_device_io(d.handle, C.uint8_t(endpoint), dataPtr, C.size_t(len(buffer)), &actual, &status, &errorPtr)) {
-		return -int32(unix.EIO), 0, nil, darwinCError(errorPtr)
+	if !bool(C.box_usbhost_device_io(d.handle, C.uint8_t(endpoint), dataPtr, C.size_t(len(buffer)), C.bool(zeroPacket), &actual, &status, &errorPtr)) {
+		return usbipStatusEIO, 0, nil, darwinCError(errorPtr)
 	}
 	return darwinIOReturnToUSBIPStatus(int32(status)), int32(actual), buffer, nil
 }
@@ -191,7 +189,7 @@ func (d *darwinUSBHostDevice) iso(endpoint uint8, buffer []byte, startFrame int3
 		packetsPtr = (*C.box_usbhost_iso_packet_t)(unsafe.Pointer(&cPackets[0]))
 	}
 	if !bool(C.box_usbhost_device_iso(d.handle, C.uint8_t(endpoint), dataPtr, C.size_t(len(buffer)), C.int32_t(startFrame), C.bool(asap), packetsPtr, C.size_t(len(cPackets)), &actual, &status, &errorPtr)) {
-		return -int32(unix.EIO), 0, nil, nil, darwinCError(errorPtr)
+		return usbipStatusEIO, 0, nil, nil, darwinCError(errorPtr)
 	}
 	for i := range packets {
 		packets[i].ActualLength = int32(cPackets[i].actual_length)
@@ -278,21 +276,21 @@ func darwinIOReturnToUSBIPStatus(status int32) int32 {
 	}
 	switch status {
 	case int32(C.kIOUSBPipeStalled), int32(C.kUSBHostReturnPipeStalled):
-		return -int32(unix.EPIPE)
+		return usbipStatusEPIPE
 	case int32(C.kIOReturnAborted), int32(C.kIOReturnNotResponding):
-		return -int32(unix.ECONNRESET)
+		return usbipStatusECONNRESET
 	case int32(C.kIOReturnNoDevice), int32(C.kIOReturnOffline):
-		return -int32(unix.ENODEV)
+		return usbipStatusENODEV
 	case int32(C.kIOReturnNotPermitted):
-		return -int32(unix.EPERM)
+		return usbipStatusEPERM
 	case int32(C.kIOReturnTimeout):
-		return -int32(unix.ETIMEDOUT)
+		return usbipStatusETIMEDOUT
 	case int32(C.kIOReturnNoResources), int32(C.kIOReturnNoMemory):
-		return -int32(unix.ENOMEM)
+		return usbipStatusENOMEM
 	case int32(C.kIOReturnBadArgument):
-		return -int32(unix.EINVAL)
+		return usbipStatusEINVAL
 	default:
-		return -int32(unix.EIO)
+		return usbipStatusEIO
 	}
 }
 

@@ -761,7 +761,7 @@ bool box_usbhost_device_control(box_usbhost_device_t *device, const uint8_t setu
 	}
 }
 
-bool box_usbhost_device_io(box_usbhost_device_t *device, uint8_t endpoint, uint8_t *data, size_t data_len, size_t *actual_out, int32_t *status_out, char **error_out) {
+bool box_usbhost_device_io(box_usbhost_device_t *device, uint8_t endpoint, uint8_t *data, size_t data_len, bool zero_packet, size_t *actual_out, int32_t *status_out, char **error_out) {
 	BoxUSBHostDevice *box = box_device(device);
 	if (box == nil) {
 		box_set_error_string(error_out, @"IOUSBHostPipe IO: invalid handle");
@@ -780,6 +780,16 @@ bool box_usbhost_device_io(box_usbhost_device_t *device, uint8_t endpoint, uint8
 		NSError *error = nil;
 		NSUInteger actual = 0;
 		BOOL ok = [pipe sendIORequestWithData:payload bytesTransferred:&actual completionTimeout:0 error:&error];
+		if (ok && zero_packet && (endpoint & 0x80) == 0 && actual == data_len && data_len > 0) {
+			const __auto_type descriptors = pipe.descriptors;
+			if (descriptors != NULL && (descriptors->descriptor.bmAttributes & 3) == 2) {
+				uint16_t packet_size = USBToHost16(descriptors->descriptor.wMaxPacketSize) & 0x7ff;
+				if (packet_size > 0 && actual % packet_size == 0) {
+					NSUInteger zero = 0;
+					ok = [pipe sendIORequestWithData:nil bytesTransferred:&zero completionTimeout:0 error:&error];
+				}
+			}
+		}
 		if (actual_out != NULL) {
 			*actual_out = actual;
 		}

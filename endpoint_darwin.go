@@ -10,8 +10,6 @@ import (
 
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
-
-	"golang.org/x/sys/unix"
 )
 
 const (
@@ -234,13 +232,13 @@ func (e *darwinEndpoint) finalizePending(pending *pendingTransfer) {
 	var length int
 	switch {
 	case errors.Is(err, ErrCanceled):
-		status = -int32(unix.ECONNRESET)
+		status = usbipStatusECONNRESET
 		length = 0
 	case errors.Is(err, ErrPeerClosed):
-		status = -int32(unix.ENODEV)
+		status = usbipStatusENODEV
 		length = 0
 	case err != nil:
-		status = -int32(unix.EIO)
+		status = usbipStatusEIO
 		length = 0
 	default:
 		var acceptErr error
@@ -262,21 +260,21 @@ func (e *darwinEndpoint) finalizePending(pending *pendingTransfer) {
 
 func (p *pendingTransfer) validateResponse(response SubmitResponse) (int32, error) {
 	if response.ActualLength < 0 {
-		return -int32(unix.EPROTO), E.New("RET_SUBMIT actual_length is negative: ", response.ActualLength)
+		return usbipStatusEPROTO, E.New("RET_SUBMIT actual_length is negative: ", response.ActualLength)
 	}
 	if int(response.ActualLength) > p.requestLen {
-		return -int32(unix.EOVERFLOW), E.New("RET_SUBMIT actual_length exceeds request length: actual_length ", response.ActualLength, ", request ", p.requestLen)
+		return usbipStatusEOVERFLOW, E.New("RET_SUBMIT actual_length exceeds request length: actual_length ", response.ActualLength, ", request ", p.requestLen)
 	}
 	if p.direction != USBIPDirIn {
 		return 0, nil
 	}
 	if len(response.Buffer) > p.requestLen {
-		return -int32(unix.EOVERFLOW), E.New("RET_SUBMIT buffer exceeds request length: buffer ", len(response.Buffer), ", request ", p.requestLen)
+		return usbipStatusEOVERFLOW, E.New("RET_SUBMIT buffer exceeds request length: buffer ", len(response.Buffer), ", request ", p.requestLen)
 	}
 	if len(response.IsoPackets) > 0 {
 		err := ValidateIsoResponse(p.requestLen, int(response.ActualLength), response.IsoPackets, len(response.Buffer))
 		if err != nil {
-			return -int32(unix.EPROTO), err
+			return usbipStatusEPROTO, err
 		}
 	}
 	return 0, nil
@@ -328,7 +326,7 @@ func (e *darwinEndpoint) startTransfer(transfer darwinCITransfer, noResponse boo
 		return e.startIsoTransfer(transfer, message, noResponse)
 	default:
 		if !noResponse {
-			_ = e.stateMachine.complete(transfer, darwinUSBIPStatusToCIStatus(-int32(unix.EIO)), 0)
+			_ = e.stateMachine.complete(transfer, darwinUSBIPStatusToCIStatus(usbipStatusEIO), 0)
 		}
 		return nil
 	}
@@ -361,7 +359,7 @@ func (e *darwinEndpoint) startControlStatusTransfer(transfer darwinCITransfer, n
 	})
 	if err != nil {
 		if !noResponse {
-			_ = e.stateMachine.complete(transfer, darwinUSBIPStatusToCIStatus(-int32(unix.EIO)), 0)
+			_ = e.stateMachine.complete(transfer, darwinUSBIPStatusToCIStatus(usbipStatusEIO), 0)
 		}
 		return nil
 	}
@@ -376,7 +374,7 @@ func (e *darwinEndpoint) startControlStatusTransfer(transfer darwinCITransfer, n
 func (e *darwinEndpoint) startControlDataTransfer(transfer darwinCITransfer, message darwinCIMessage, noResponse bool) *pendingTransfer {
 	if !e.setupSet {
 		if !noResponse {
-			_ = e.stateMachine.complete(transfer, darwinUSBIPStatusToCIStatus(-int32(unix.EPROTO)), 0)
+			_ = e.stateMachine.complete(transfer, darwinUSBIPStatusToCIStatus(usbipStatusEPROTO), 0)
 		}
 		return nil
 	}
@@ -403,7 +401,7 @@ func (e *darwinEndpoint) startControlDataTransfer(transfer darwinCITransfer, mes
 	})
 	if err != nil {
 		if !noResponse {
-			_ = e.stateMachine.complete(transfer, darwinUSBIPStatusToCIStatus(-int32(unix.EIO)), 0)
+			_ = e.stateMachine.complete(transfer, darwinUSBIPStatusToCIStatus(usbipStatusEIO), 0)
 		}
 		return nil
 	}
@@ -440,7 +438,7 @@ func (e *darwinEndpoint) startNormalTransfer(transfer darwinCITransfer, message 
 	})
 	if err != nil {
 		if !noResponse {
-			_ = e.stateMachine.complete(transfer, darwinUSBIPStatusToCIStatus(-int32(unix.EIO)), 0)
+			_ = e.stateMachine.complete(transfer, darwinUSBIPStatusToCIStatus(usbipStatusEIO), 0)
 		}
 		return nil
 	}
@@ -484,7 +482,7 @@ func (e *darwinEndpoint) startIsoTransfer(transfer darwinCITransfer, message dar
 	transaction, err := e.peer.Submit(command)
 	if err != nil {
 		if !noResponse {
-			_ = e.stateMachine.complete(transfer, darwinUSBIPStatusToCIStatus(-int32(unix.EIO)), 0)
+			_ = e.stateMachine.complete(transfer, darwinUSBIPStatusToCIStatus(usbipStatusEIO), 0)
 		}
 		return nil
 	}

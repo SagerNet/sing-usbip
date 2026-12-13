@@ -21,7 +21,7 @@ func (e *darwinIOUSBHostEngine) Submit(req URBRequest) URBResponse {
 		status, actual, outBuf, isoOut, err := e.device.iso(req.Endpoint, req.Buffer, command.StartFrame, asap, req.IsoPackets)
 		return URBResponse{Status: status, ActualLength: actual, Buffer: outBuf, IsoPackets: isoOut, Error: err}
 	default:
-		status, actual, outBuf, err := e.device.io(req.Endpoint, req.Buffer)
+		status, actual, outBuf, err := e.device.io(req.Endpoint, req.Buffer, command.TransferFlags&usbipTransferFlagZeroPacket != 0)
 		return URBResponse{Status: status, ActualLength: actual, Buffer: outBuf, Error: err}
 	}
 }

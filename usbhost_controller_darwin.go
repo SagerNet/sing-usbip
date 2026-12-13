@@ -14,8 +14,6 @@ import "C"
 import (
 	"runtime/cgo"
 	"unsafe"
-
-	"golang.org/x/sys/unix"
 )
 
 const (
@@ -304,24 +302,31 @@ func box_usbip_darwin_controller_doorbell(ref C.uintptr_t, doorbell C.uint32_t) 
 	controller.enqueueEvent(darwinControllerEvent{doorbell: uint32(doorbell)})
 }
 
+//export box_usbip_darwin_controller_exception
+func box_usbip_darwin_controller_exception(ref C.uintptr_t, code C.uintptr_t) {
+	controller := cgo.Handle(ref).Value().(*darwinVirtualController)
+	controller.logger.Warn("IOUSBHostControllerInterface exception ", uintptr(code))
+	controller.requestClose()
+}
+
 func darwinUSBIPStatusToCIStatus(status int32) int {
 	if status == 0 {
 		return int(C.IOUSBHostCIMessageStatusSuccess)
 	}
-	switch -status {
-	case int32(unix.EPIPE):
+	switch status {
+	case usbipStatusEPIPE:
 		return int(C.IOUSBHostCIMessageStatusStallError)
-	case int32(unix.ENODEV), int32(unix.ECONNRESET):
+	case usbipStatusENODEV, usbipStatusECONNRESET:
 		return int(C.IOUSBHostCIMessageStatusOffline)
-	case int32(unix.ETIMEDOUT):
+	case usbipStatusETIMEDOUT:
 		return int(C.IOUSBHostCIMessageStatusTimeout)
-	case int32(unix.ENOMEM):
+	case usbipStatusENOMEM:
 		return int(C.IOUSBHostCIMessageStatusNoResources)
-	case int32(unix.EINVAL):
+	case usbipStatusEINVAL:
 		return int(C.IOUSBHostCIMessageStatusBadArgument)
-	case int32(unix.EPERM):
+	case usbipStatusEPERM:
 		return int(C.IOUSBHostCIMessageStatusNotPermitted)
-	case int32(unix.EOVERFLOW):
+	case usbipStatusEOVERFLOW:
 		return int(C.IOUSBHostCIMessageStatusOverrunError)
 	default:
 		return int(C.IOUSBHostCIMessageStatusError)

@@ -5,6 +5,8 @@
 
 #import <IOUSBHost/AppleUSBDescriptorParsing.h>
 #import <mach/mach_time.h>
+#import <IOKit/usb/IOUSBHostFamilyDefinitions.h>
+#import <objc/runtime.h>
 
 @interface BoxUSBHostController : NSObject
 @property(nonatomic, strong) IOUSBHostControllerInterface *controller;
@@ -56,6 +58,23 @@ static IOUSBHostCIDeviceSpeed box_ci_speed(uint32_t usbip_speed) {
 	}
 }
 
+static char box_interest_key;
+
+// Interest notifications arrive on a separate queue. Forward exceptions to
+// the same queue drained before the Go callback handle is released.
+static void box_controller_interest(void *refCon, io_service_t service, uint32_t type, void *argument) {
+	if (type != kUSBHostMessageControllerException) {
+		return;
+	}
+	id controller = (__bridge id)refCon;
+	@synchronized (controller) {
+		void (^handler)(uintptr_t) = objc_getAssociatedObject(controller, &box_interest_key);
+		if (handler != nil) {
+			handler((uintptr_t)argument);
+		}
+	}
+}
+
 box_usbhost_controller_t *box_usbhost_controller_create(uintptr_t ref, uint8_t port_count, uint32_t speed, char **error_out) {
 	@autoreleasepool {
 		if (port_count == 0 || port_count > 15) {
@@ -100,12 +119,17 @@ box_usbhost_controller_t *box_usbhost_controller_create(uintptr_t ref, uint8_t p
 		                                                                                                error:&error
 		                                                                                       commandHandler:command_handler
 		                                                                                      doorbellHandler:doorbell_handler
-		                                                                                      interestHandler:NULL];
+		                                                                                      interestHandler:box_controller_interest];
 		if (controller == nil || error.code != KERN_SUCCESS) {
 			box_set_error_from_nserror(error_out, @"IOUSBHostControllerInterface initWithCapabilities", error);
 			return NULL;
 		}
 		BoxUSBHostController *box = [[BoxUSBHostController alloc] init];
+		objc_setAssociatedObject(controller, &box_interest_key, ^(uintptr_t code) {
+			dispatch_async(queue, ^{
+				box_usbip_darwin_controller_exception(ref, code);
+			});
+		}, OBJC_ASSOCIATION_COPY);
 		box.controller = controller;
 		box.ref = ref;
 		box_usbhost_controller_t *handle = calloc(1, sizeof(*handle));
@@ -121,6 +145,9 @@ void box_usbhost_controller_destroy(box_usbhost_controller_t *controller) {
 	}
 	BoxUSBHostController *box = box_controller(controller);
 	if (box != nil) {
+		@synchronized (box.controller) {
+			objc_setAssociatedObject(box.controller, &box_interest_key, nil, OBJC_ASSOCIATION_ASSIGN);
+		}
 		[box.controller destroy];
 	}
 	// Drain the serial command/doorbell queue before releasing the

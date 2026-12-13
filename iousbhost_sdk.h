@@ -183,7 +183,18 @@ typedef void (^IOUSBHostInterestHandler)(IOUSBHostObject *hostObject, uint32_t m
 - (BOOL)selectAlternateSetting:(NSUInteger)alternateSetting error:(NSError *_Nullable *_Nullable)error;
 @end
 
+// Prefix of IOUSBHostIOSourceDescriptors used to read the active pipe.
+typedef struct {
+    uint16_t bcdUSB;
+    struct __attribute__((packed)) {
+        uint8_t bLength, bDescriptorType, bEndpointAddress, bmAttributes;
+        uint16_t wMaxPacketSize;
+        uint8_t bInterval;
+    } descriptor;
+} BoxUSBPipeDescriptors;
+
 @interface IOUSBHostPipe : NSObject
+@property(readonly) const BoxUSBPipeDescriptors *descriptors;
 - (BOOL)sendIORequestWithData:(nullable NSMutableData *)data
              bytesTransferred:(nullable NSUInteger *)bytesTransferred
             completionTimeout:(NSTimeInterval)completionTimeout

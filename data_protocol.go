@@ -26,8 +26,20 @@ const (
 	usbipTransferFlagShortNotOK = 0x0001
 	usbipTransferFlagIsoASAP    = 0x0002
 	usbipTransferFlagZeroPacket = 0x0040
-	usbipStatusEIO              = -5
-	usbipStatusECONNRESET       = -104
+)
+
+// USB/IP uses Linux errno values on every platform.
+const (
+	usbipStatusEPERM      = -1
+	usbipStatusEIO        = -5
+	usbipStatusENOMEM     = -12
+	usbipStatusENODEV     = -19
+	usbipStatusEINVAL     = -22
+	usbipStatusEPIPE      = -32
+	usbipStatusEPROTO     = -71
+	usbipStatusEOVERFLOW  = -75
+	usbipStatusECONNRESET = -104
+	usbipStatusETIMEDOUT  = -110
 )
 
 type DataHeader struct {
