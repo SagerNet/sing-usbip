@@ -123,7 +123,6 @@ func (p *UsbIpPeer) Close() error {
 	return nil
 }
 
-// Linux's RET_UNLINK in that race carries status 0; no state update needed.
 func (p *UsbIpPeer) cancel(submitSeqnum uint32) error {
 	unlinkSeqnum := p.seq.Add(1)
 
@@ -215,6 +214,8 @@ func (p *UsbIpPeer) consumeUnlink(unlinkSeqnum uint32) *UrbTransaction {
 
 func (p *UsbIpPeer) readLoop() {
 	defer close(p.done)
+	stopCloseOnCancel := closeConnOnContextDone(p.ctx, p.conn)
+	defer stopCloseOnCancel()
 	defer p.closeCtx()
 	defer p.drainPending()
 
@@ -239,9 +240,11 @@ func (p *UsbIpPeer) readLoop() {
 			if p.consumePending(header.SeqNum) == nil {
 				continue
 			}
-			p.deliverSubmit(transaction, response)
+			// The device completed the URB before the peer could unlink it.
+			// A later RET_UNLINK cannot undo this completion.
+			transaction.finalize(response, nil)
 		case RetUnlink:
-			_, err := ReadUnlinkResponseBody(p.conn, header)
+			response, err := ReadUnlinkResponseBody(p.conn, header)
 			if err != nil {
 				p.setReadError(err)
 				return
@@ -250,23 +253,19 @@ func (p *UsbIpPeer) readLoop() {
 			if transaction == nil {
 				continue
 			}
-			transaction.finalize(SubmitResponse{}, ErrCanceled)
+			if response.Status == usbipStatusECONNRESET {
+				transaction.finalize(SubmitResponse{}, ErrCanceled)
+			} else {
+				transaction.finalize(SubmitResponse{
+					Header: DataHeader{Command: RetSubmit, SeqNum: transaction.seqnum},
+					Status: response.Status,
+				}, nil)
+			}
 		default:
 			p.setReadError(E.New("unexpected USB/IP response ", fmt.Sprintf("0x%08x", header.Command)))
 			return
 		}
 	}
-}
-
-func (p *UsbIpPeer) deliverSubmit(transaction *UrbTransaction, response SubmitResponse) {
-	transaction.access.Lock()
-	canceling := transaction.canceling
-	transaction.access.Unlock()
-	if canceling {
-		transaction.finalize(SubmitResponse{}, ErrCanceled)
-		return
-	}
-	transaction.finalize(response, nil)
 }
 
 func (p *UsbIpPeer) drainPending() {

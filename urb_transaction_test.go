@@ -85,8 +85,9 @@ func TestUrbTransactionCancelAfterUrbCompleted(t *testing.T) {
 
 	require.NoError(t, transaction.Cancel())
 
-	_, err = transaction.Wait()
-	require.ErrorIs(t, err, ErrCanceled)
+	response, err := transaction.Wait()
+	require.NoError(t, err)
+	require.Equal(t, []byte{1, 2, 3, 4}, response.Buffer)
 
 	serverDone.Wait()
 

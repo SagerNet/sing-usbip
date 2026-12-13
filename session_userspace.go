@@ -30,10 +30,11 @@ type userspaceURBSession struct {
 
 	writeAccess  sync.Mutex
 	access       sync.Mutex
-	pending      map[uint32]userspaceSubmitState
+	pending      map[uint32]*userspaceSubmit
 	pendingBytes int
-	endpoints    map[uint8]*userspaceEndpointState
+	endpoints    map[uint8][]*userspaceSubmit
 	wg           sync.WaitGroup
+	draining     bool
 
 	done     chan struct{}
 	doneOnce sync.Once
@@ -49,24 +50,12 @@ type userspaceURBSession struct {
 	closeErr    error
 }
 
-type userspaceSubmitState struct {
-	command     SubmitCommand
-	endpoint    uint8
-	bufferBytes int
-	started     bool
-	entered     bool
-	unlinked    bool
-	drained     chan struct{}
-}
-
-type userspaceEndpointState struct {
-	active uint32
-	queued []uint32
-}
-
-type userspaceNextSubmit struct {
-	sequence uint32
-	command  SubmitCommand
+type userspaceSubmit struct {
+	command   SubmitCommand
+	endpoint  uint8
+	unlink    *UnlinkCommand
+	finished  chan struct{}
+	abortDone chan struct{}
 }
 
 func newUserspaceURBSession(ctx context.Context, logger logger.ContextLogger, conn net.Conn, engine URBEngine) *userspaceURBSession {
@@ -75,8 +64,8 @@ func newUserspaceURBSession(ctx context.Context, logger logger.ContextLogger, co
 		logger:    logger,
 		conn:      conn,
 		engine:    engine,
-		pending:   make(map[uint32]userspaceSubmitState),
-		endpoints: make(map[uint8]*userspaceEndpointState),
+		pending:   make(map[uint32]*userspaceSubmit),
+		endpoints: make(map[uint8][]*userspaceSubmit),
 		done:      make(chan struct{}),
 	}
 }
@@ -102,18 +91,18 @@ func (s *userspaceURBSession) Start() error {
 
 func (s *userspaceURBSession) Close() error {
 	s.closeOnce.Do(func() {
+		s.stateAccess.Lock()
+		started := s.started
+		s.closed = true
+		s.stateAccess.Unlock()
 		s.closeErr = common.Close(s.conn)
+		if started {
+			<-s.done
+		} else {
+			s.markDone(nil)
+		}
+		_ = s.engine.Close()
 	})
-	s.stateAccess.Lock()
-	started := s.started
-	s.closed = true
-	s.stateAccess.Unlock()
-	if started {
-		<-s.done
-	} else {
-		s.markDone(nil)
-	}
-	_ = s.engine.Close()
 	return s.closeErr
 }
 
@@ -170,37 +159,15 @@ func (s *userspaceURBSession) serve() error {
 			if err != nil {
 				return err
 			}
-			next, shouldStart, err := s.enqueueSubmit(command)
-			if err != nil {
+			if err = s.enqueueSubmit(command); err != nil {
 				return err
-			}
-			if shouldStart {
-				s.startSubmit(next)
 			}
 		case CmdUnlink:
 			command, err := ReadUnlinkCommandBody(s.conn, header)
 			if err != nil {
 				return err
 			}
-			status := int32(0)
-			endpoint, drained, shouldAbort, found := s.unlinkSubmit(command.SeqNum)
-			if found {
-				if shouldAbort {
-					abortErr := s.engine.AbortEndpoint(endpoint)
-					if abortErr != nil {
-						s.logger.Debug("abort endpoint ", fmt.Sprintf("0x%02x", endpoint), ": ", abortErr)
-					}
-				}
-				s.awaitDrained(endpoint, drained, shouldAbort)
-				status = usbipStatusECONNRESET
-			}
-			s.writeAccess.Lock()
-			err = WriteUnlinkResponse(s.conn, UnlinkResponse{
-				Header: DataHeader{Command: RetUnlink, SeqNum: header.SeqNum, DevID: header.DevID, Direction: header.Direction, Endpoint: header.Endpoint},
-				Status: status,
-			})
-			s.writeAccess.Unlock()
-			if err != nil {
+			if err = s.unlinkSubmit(command); err != nil {
 				return err
 			}
 		default:
@@ -209,117 +176,166 @@ func (s *userspaceURBSession) serve() error {
 	}
 }
 
-func (s *userspaceURBSession) enqueueSubmit(command SubmitCommand) (userspaceNextSubmit, bool, error) {
+// Each endpoint processes its own queue. Both directions of endpoint zero
+// share a single control pipe.
+func (s *userspaceURBSession) enqueueSubmit(command SubmitCommand) error {
 	var endpoint uint8
 	if command.Header.Endpoint != 0 {
 		endpoint = commandEndpoint(command)
 	}
-	sequence := command.Header.SeqNum
-
+	seq := command.Header.SeqNum
 	s.access.Lock()
 	defer s.access.Unlock()
-
-	if _, exists := s.pending[sequence]; exists {
-		return userspaceNextSubmit{}, false, E.New("duplicate submit seqnum ", sequence)
+	if _, exists := s.pending[seq]; exists {
+		return E.New("duplicate submit seqnum ", seq)
 	}
 	if len(s.pending) >= maxPendingSubmits {
-		return userspaceNextSubmit{}, false, E.New("too many outstanding submits (", len(s.pending), ")")
+		return E.New("too many outstanding submits (", len(s.pending), ")")
 	}
 	if s.pendingBytes+len(command.Buffer) > maxPendingSubmitBytes {
-		return userspaceNextSubmit{}, false, E.New("outstanding submit payloads exceed ", maxPendingSubmitBytes, " bytes")
+		return E.New("outstanding submit payloads exceed ", maxPendingSubmitBytes, " bytes")
 	}
-	state := userspaceSubmitState{
-		command:     command,
-		endpoint:    endpoint,
-		bufferBytes: len(command.Buffer),
+	request := &userspaceSubmit{command: command, endpoint: endpoint}
+	s.pending[seq] = request
+	s.pendingBytes += len(command.Buffer)
+	s.endpoints[endpoint] = append(s.endpoints[endpoint], request)
+	if len(s.endpoints[endpoint]) == 1 {
+		s.wg.Add(1)
+		go s.runEndpoint(request)
 	}
-	s.pendingBytes += state.bufferBytes
-	endpointState, found := s.endpoints[endpoint]
-	if !found {
-		endpointState = &userspaceEndpointState{}
-		s.endpoints[endpoint] = endpointState
-	}
-	if endpointState.active == 0 {
-		state.started = true
-		s.pending[sequence] = state
-		endpointState.active = sequence
-		return userspaceNextSubmit{
-			sequence: sequence,
-			command:  command,
-		}, true, nil
-	}
-	s.pending[sequence] = state
-	endpointState.queued = append(endpointState.queued, sequence)
-	return userspaceNextSubmit{}, false, nil
+	return nil
 }
 
-func (s *userspaceURBSession) startSubmit(next userspaceNextSubmit) {
-	s.wg.Add(1)
-	go func() {
-		defer s.wg.Done()
-
+func (s *userspaceURBSession) runEndpoint(request *userspaceSubmit) {
+	defer s.wg.Done()
+	endpoint := request.endpoint
+	for {
+		s.access.Lock()
+		skip := request.unlink != nil || s.draining
+		s.access.Unlock()
 		var response SubmitResponse
 		var submitErr error
-		entered := s.enterSubmit(next.sequence)
-		if entered {
-			response, submitErr = s.handleSubmit(next.command)
+		if !skip {
+			response, submitErr = s.handleSubmit(request.command)
 		}
-		shouldSend, followUp, hasFollowUp := s.finishSubmit(next.sequence)
-		if shouldSend && entered {
-			s.writeAccess.Lock()
-			err := WriteSubmitResponse(s.conn, response)
-			s.writeAccess.Unlock()
-			if err != nil {
-				s.failFatal(err)
+
+		// Commit the completion and write it in the same order. A late
+		// CMD_UNLINK must never overtake the corresponding RET_SUBMIT.
+		s.writeAccess.Lock()
+		s.access.Lock()
+		delete(s.pending, request.command.Header.SeqNum)
+		s.pendingBytes -= len(request.command.Buffer)
+		unlink := request.unlink
+		draining := s.draining
+		if request.finished != nil {
+			close(request.finished)
+		}
+		s.access.Unlock()
+		var err error
+		if !draining {
+			if unlink != nil {
+				err = s.writeUnlink(*unlink, usbipStatusECONNRESET)
+			} else {
+				err = WriteSubmitResponse(s.conn, response)
 			}
 		}
-		if submitErr != nil {
-			s.failFatal(submitErr)
+		s.writeAccess.Unlock()
+		// AbortEndpoint acts on the whole pipe. Do not let a late abort
+		// hit the next transfer, even if the queue was empty at unlink.
+		if request.abortDone != nil {
+			<-request.abortDone
 		}
-		if hasFollowUp {
-			s.startSubmit(followUp)
+		if err != nil || submitErr != nil {
+			s.failFatal(E.Errors(err, submitErr))
+			return
+		}
+		s.access.Lock()
+		queue := s.endpoints[endpoint]
+		if s.draining || len(queue) == 1 {
+			delete(s.endpoints, endpoint)
+			s.access.Unlock()
+			return
+		}
+		queue[0] = nil
+		s.endpoints[endpoint] = queue[1:]
+		request = queue[1]
+		s.access.Unlock()
+	}
+}
+
+func (s *userspaceURBSession) unlinkSubmit(command UnlinkCommand) error {
+	s.access.Lock()
+	request := s.pending[command.SeqNum]
+	var status int32
+	if request != nil && request.unlink == nil {
+		queue := s.endpoints[request.endpoint]
+		if queue[0] == request {
+			request.unlink = &command
+			s.abortSubmit(request)
+			s.access.Unlock()
+			return nil
+		}
+		index := slices.Index(queue, request)
+		s.endpoints[request.endpoint] = slices.Delete(queue, index, index+1)
+		delete(s.pending, command.SeqNum)
+		s.pendingBytes -= len(request.command.Buffer)
+		status = usbipStatusECONNRESET
+	}
+	s.access.Unlock()
+	s.writeAccess.Lock()
+	defer s.writeAccess.Unlock()
+	return s.writeUnlink(command, status)
+}
+
+func (s *userspaceURBSession) writeUnlink(command UnlinkCommand, status int32) error {
+	header := command.Header
+	header.Command = RetUnlink
+	return WriteUnlinkResponse(s.conn, UnlinkResponse{Header: header, Status: status})
+}
+
+// Called with access held. The first abort can race with the driver
+// queueing the transfer. Retry until the submission has returned.
+func (s *userspaceURBSession) abortSubmit(request *userspaceSubmit) {
+	if request.finished != nil {
+		return
+	}
+	request.finished = make(chan struct{})
+	request.abortDone = make(chan struct{})
+	go func() {
+		defer close(request.abortDone)
+		ticker := time.NewTicker(100 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-request.finished:
+				return
+			default:
+			}
+			err := s.engine.AbortEndpoint(request.endpoint)
+			if err != nil {
+				s.logger.Debug("abort endpoint ", fmt.Sprintf("0x%02x", request.endpoint), ": ", err)
+			}
+			select {
+			case <-request.finished:
+				return
+			case <-ticker.C:
+			}
 		}
 	}()
 }
 
-func (s *userspaceURBSession) enterSubmit(seq uint32) bool {
+func (s *userspaceURBSession) drainSubmits() {
+	_ = s.conn.Close()
 	s.access.Lock()
-	defer s.access.Unlock()
-	pending, found := s.pending[seq]
-	if !found || pending.unlinked {
-		return false
-	}
-	pending.entered = true
-	s.pending[seq] = pending
-	return true
-}
-
-// The endpoint abort and the submit's entry into the engine race inside
-// the driver, so a single abort may fire before the URB is queued and
-// strand it.
-func (s *userspaceURBSession) awaitDrained(endpoint uint8, drained <-chan struct{}, reAbort bool) {
-	if !reAbort {
-		<-drained
-		return
-	}
-	ticker := time.NewTicker(100 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-drained:
-			return
-		case <-ticker.C:
-			select {
-			case <-drained:
-				return
-			default:
-			}
-			abortErr := s.engine.AbortEndpoint(endpoint)
-			if abortErr != nil {
-				s.logger.Debug("re-abort endpoint ", fmt.Sprintf("0x%02x", endpoint), ": ", abortErr)
-			}
+	s.draining = true
+	for _, queue := range s.endpoints {
+		request := queue[0]
+		if s.pending[request.command.Header.SeqNum] == request {
+			s.abortSubmit(request)
 		}
 	}
+	s.access.Unlock()
+	s.wg.Wait()
 }
 
 func (s *userspaceURBSession) handleSubmit(command SubmitCommand) (SubmitResponse, error) {
@@ -402,157 +418,6 @@ func packIsoInResponseBuffer(buffer []byte, packets []IsoPacketDescriptor) []byt
 		packed = append(packed, buffer[offset:offset+length]...)
 	}
 	return packed
-}
-
-func (s *userspaceURBSession) unlinkSubmit(seq uint32) (uint8, <-chan struct{}, bool, bool) {
-	var drained chan struct{}
-
-	s.access.Lock()
-	pending, found := s.pending[seq]
-	if !found {
-		s.access.Unlock()
-		return 0, nil, false, false
-	}
-	if pending.drained == nil {
-		pending.drained = make(chan struct{})
-	}
-	drained = pending.drained
-	if !pending.started {
-		endpointState := s.endpoints[pending.endpoint]
-		if endpointState != nil {
-			queueIndex := slices.Index(endpointState.queued, seq)
-			if queueIndex >= 0 {
-				endpointState.queued = slices.Delete(endpointState.queued, queueIndex, queueIndex+1)
-			}
-			if endpointState.active == 0 && len(endpointState.queued) == 0 {
-				delete(s.endpoints, pending.endpoint)
-			}
-		}
-		delete(s.pending, seq)
-		s.pendingBytes -= pending.bufferBytes
-		s.access.Unlock()
-		close(drained)
-		return pending.endpoint, drained, false, true
-	}
-	shouldAbort := pending.entered && !pending.unlinked
-	pending.unlinked = true
-	s.pending[seq] = pending
-	s.access.Unlock()
-	return pending.endpoint, drained, shouldAbort, true
-}
-
-func (s *userspaceURBSession) finishSubmit(seq uint32) (bool, userspaceNextSubmit, bool) {
-	var drained chan struct{}
-	var followUp userspaceNextSubmit
-	var hasFollowUp bool
-
-	s.access.Lock()
-	pending, found := s.pending[seq]
-	if !found {
-		s.access.Unlock()
-		return true, userspaceNextSubmit{}, false
-	}
-	endpointState := s.endpoints[pending.endpoint]
-	if endpointState != nil && endpointState.active == seq {
-		endpointState.active = 0
-	}
-	delete(s.pending, seq)
-	s.pendingBytes -= pending.bufferBytes
-	if endpointState != nil {
-		for len(endpointState.queued) > 0 {
-			nextSequence := endpointState.queued[0]
-			endpointState.queued = endpointState.queued[1:]
-			nextPending, nextFound := s.pending[nextSequence]
-			if !nextFound {
-				continue
-			}
-			nextPending.started = true
-			s.pending[nextSequence] = nextPending
-			endpointState.active = nextSequence
-			followUp = userspaceNextSubmit{
-				sequence: nextSequence,
-				command:  nextPending.command,
-			}
-			hasFollowUp = true
-			break
-		}
-		if endpointState.active == 0 && len(endpointState.queued) == 0 {
-			delete(s.endpoints, pending.endpoint)
-		}
-	}
-	drained = pending.drained
-	unlinked := pending.unlinked
-	s.access.Unlock()
-	if drained != nil {
-		close(drained)
-	}
-	return !unlinked, followUp, hasFollowUp
-}
-
-func (s *userspaceURBSession) drainSubmits() {
-	s.abortPendingSubmits()
-	waitDone := make(chan struct{})
-	go func() {
-		s.wg.Wait()
-		close(waitDone)
-	}()
-	ticker := time.NewTicker(100 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-waitDone:
-			return
-		case <-ticker.C:
-			s.abortPendingSubmits()
-		}
-	}
-}
-
-func (s *userspaceURBSession) abortPendingSubmits() {
-	var (
-		activeEndpoints []uint8
-		drained         []chan struct{}
-	)
-
-	s.access.Lock()
-	seen := make(map[uint8]struct{})
-	for seq, pending := range s.pending {
-		if !pending.started {
-			delete(s.pending, seq)
-			s.pendingBytes -= pending.bufferBytes
-			if pending.drained != nil {
-				drained = append(drained, pending.drained)
-			}
-			continue
-		}
-		if pending.entered {
-			seen[pending.endpoint] = struct{}{}
-		}
-		pending.unlinked = true
-		s.pending[seq] = pending
-	}
-	for endpoint := range s.endpoints {
-		endpointState := s.endpoints[endpoint]
-		if endpointState != nil {
-			endpointState.queued = nil
-		}
-	}
-	s.access.Unlock()
-
-	for _, drainedChannel := range drained {
-		close(drainedChannel)
-	}
-	activeEndpoints = make([]uint8, 0, len(seen))
-	for endpoint := range seen {
-		activeEndpoints = append(activeEndpoints, endpoint)
-	}
-	slices.Sort(activeEndpoints)
-	for _, endpoint := range activeEndpoints {
-		err := s.engine.AbortEndpoint(endpoint)
-		if err != nil {
-			s.logger.Debug("abort endpoint ", fmt.Sprintf("0x%02x", endpoint), ": ", err)
-		}
-	}
 }
 
 func commandEndpoint(command SubmitCommand) uint8 {
