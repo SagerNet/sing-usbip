@@ -1,40 +1,8 @@
-//go:build linux || (darwin && cgo) || windows
-
 package usbip
 
 import (
 	"context"
-	"errors"
-	"fmt"
-	"net"
 	"slices"
-	"time"
-
-	E "github.com/sagernet/sing/common/exceptions"
-	N "github.com/sagernet/sing/common/network"
-)
-
-const (
-	clientReconnectDelay         = 5 * time.Second
-	controlPingInterval          = 10 * time.Second
-	controlReadTimeout           = 30 * time.Second
-	controlWriteTimeout          = 5 * time.Second
-	controlSessionIdleHint       = "control session lost"
-	controlHandshakeBackoffStart = time.Second
-	controlHandshakeBackoffMax   = 30 * time.Second
-
-	opExchangeWriteTimeout = 5 * time.Second
-	opExchangeReadTimeout  = 30 * time.Second
-
-	maxImmediateReconnects        = 3
-	controlSessionHealthyDuration = 30 * time.Second
-)
-
-var (
-	errImmediateReconnect = E.New("usbip control reconnect")
-	errControlTransient   = E.New("usbip control transient")
-	errDialFailed         = E.New("dial server")
-	errImportRejected     = E.New("remote rejected import")
 )
 
 type clientAssignedWorker struct {
@@ -67,194 +35,8 @@ func (c *ClientService) initializeWorkers() {
 	}
 }
 
-func (c *ClientService) run() {
-	defer c.stopAllWorkers()
-
-	var transientStreak int
-	var immediateStreak int
-	backoff := controlHandshakeBackoffStart
-	immediate := true
-
-	for {
-		if !immediate {
-			delay := clientReconnectDelay
-			if transientStreak > 0 {
-				delay = backoff
-				backoff *= 2
-				if backoff > controlHandshakeBackoffMax {
-					backoff = controlHandshakeBackoffMax
-				}
-			}
-			if !sleepCtx(c.ctx, delay) {
-				return
-			}
-		}
-		immediate = false
-
-		sessionStart := time.Now()
-		err := c.runControlSession()
-		if c.ctx.Err() != nil {
-			return
-		}
-		if time.Since(sessionStart) >= controlSessionHealthyDuration {
-			immediateStreak = 0
-		}
-
-		if errors.Is(err, errControlTransient) {
-			transientStreak++
-			c.logger.Warn("control handshake ", c.serverAddr, ": ", err)
-			continue
-		}
-
-		if err != nil {
-			c.logger.Error("control ", c.serverAddr, ": ", err)
-		}
-		transientStreak = 0
-		backoff = controlHandshakeBackoffStart
-		if errors.Is(err, errImmediateReconnect) && immediateStreak < maxImmediateReconnects {
-			immediateStreak++
-			immediate = true
-		}
-	}
-}
-
-func (c *ClientService) runControlSession() error {
-	conn, err := c.dialer.DialContext(c.ctx, N.NetworkTCP, c.serverAddr)
-	if err != nil {
-		return E.Cause(err, "dial ", c.serverAddr)
-	}
-	defer conn.Close()
-	stopCloseOnCancel := closeConnOnContextDone(c.ctx, conn)
-	defer stopCloseOnCancel()
-
-	_ = conn.SetWriteDeadline(time.Now().Add(controlWriteTimeout))
-	_ = conn.SetReadDeadline(time.Now().Add(controlWriteTimeout))
-	err = controlHandshake(conn)
-	if err != nil {
-		return err
-	}
-	_ = conn.SetWriteDeadline(time.Time{})
-	_ = conn.SetReadDeadline(time.Time{})
-
-	pingDone := make(chan struct{})
-	go c.controlPingLoop(conn, pingDone)
-	defer close(pingDone)
-
-	var reader controlReader
-	for {
-		err = conn.SetReadDeadline(time.Now().Add(controlReadTimeout))
-		if err != nil {
-			return err
-		}
-		var message controlMessage
-		message, err = reader.read(conn)
-		if err != nil {
-			return E.Cause(errImmediateReconnect, controlSessionIdleHint, ": ", err)
-		}
-		frame := message.Frame
-		switch frame.Type {
-		case controlFrameDeviceSnapshot:
-			var snapshot controlDeviceSnapshot
-			err = unmarshalControlPayload(message.Payload, &snapshot)
-			if err != nil {
-				return E.Cause(errImmediateReconnect, "read device snapshot: ", err)
-			}
-			devices := controlDeviceInfoMap(snapshot.Devices)
-			values := sortedControlDeviceInfoValues(devices)
-			c.remoteAccess.Lock()
-			c.remoteDevices = devices
-			c.remoteAccess.Unlock()
-			c.applyRemoteDeviceState(values)
-		case controlFramePong:
-		default:
-			return E.Cause(errImmediateReconnect, "unexpected control frame ", frame.Type)
-		}
-	}
-}
-
-func controlHandshake(conn net.Conn) error {
-	_, err := conn.Write(controlPreface[:])
-	if err != nil {
-		return E.Cause(errControlTransient, "write control preface: ", err)
-	}
-	err = writeControlMessage(conn, controlFrame{
-		Type:    controlFrameHello,
-		Version: controlProtocolVersion,
-	}, nil)
-	if err != nil {
-		return E.Cause(errControlTransient, "write control hello: ", err)
-	}
-	var ackReader controlReader
-	ackMessage, err := ackReader.read(conn)
-	if err != nil {
-		return E.Cause(errControlTransient, "read control ack: ", err)
-	}
-	if len(ackMessage.Payload) > 0 {
-		return E.New("unexpected control ack payload length ", len(ackMessage.Payload))
-	}
-	ack := ackMessage.Frame
-	if ack.Type != controlFrameAck {
-		return E.New("unexpected control ack frame ", ack.Type)
-	}
-	if ack.Version != controlProtocolVersion {
-		return E.New("unsupported control version ", ack.Version)
-	}
-	return nil
-}
-
-func FetchControlDeviceEntries(conn net.Conn) ([]DeviceEntry, error) {
-	err := controlHandshake(conn)
-	if err != nil {
-		return nil, err
-	}
-	var reader controlReader
-	for {
-		var message controlMessage
-		message, err = reader.read(conn)
-		if err != nil {
-			return nil, E.Cause(err, "read control frame")
-		}
-		switch message.Frame.Type {
-		case controlFrameDeviceSnapshot:
-			var snapshot controlDeviceSnapshot
-			err = unmarshalControlPayload(message.Payload, &snapshot)
-			if err != nil {
-				return nil, E.Cause(err, "read device snapshot")
-			}
-			return controlDeviceInfoToEntries(snapshot.Devices, true), nil
-		case controlFramePong:
-		default:
-			return nil, E.New("unexpected control frame ", message.Frame.Type)
-		}
-	}
-}
-
-func (c *ClientService) controlPingLoop(conn net.Conn, done <-chan struct{}) {
-	ticker := time.NewTicker(controlPingInterval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-c.ctx.Done():
-			return
-		case <-done:
-			return
-		case <-ticker.C:
-			_ = conn.SetWriteDeadline(time.Now().Add(controlWriteTimeout))
-			err := writeControlMessage(conn, controlFrame{
-				Type:    controlFramePing,
-				Version: controlProtocolVersion,
-			}, nil)
-			_ = conn.SetWriteDeadline(time.Time{})
-			if err != nil {
-				_ = conn.Close()
-				return
-			}
-		}
-	}
-}
-
 func (c *ClientService) syncRemoteStateContext(ctx context.Context) error {
-	entries, err := c.fetchDevList(ctx)
+	entries, err := fetchDevList(ctx, c.remote.dialer, c.remote.serverAddr)
 	if err != nil {
 		return err
 	}
@@ -277,12 +59,7 @@ func (c *ClientService) applyRemoteDeviceState(devices []ControlDeviceInfo) {
 		if device.BusID == "" {
 			continue
 		}
-		knownKeys[device.BusID] = DeviceKey{
-			BusID:     device.BusID,
-			VendorID:  device.VendorID,
-			ProductID: device.ProductID,
-			Serial:    device.Serial,
-		}
+		knownKeys[device.BusID] = device.deviceKey()
 	}
 	c.applyMatchedExportsWithRetained(availableEntries, knownKeys)
 }
@@ -439,33 +216,4 @@ func (c *ClientService) stopAllWorkers() {
 	for _, cancel := range cancels {
 		cancel()
 	}
-}
-
-func (c *ClientService) fetchDevList(ctx context.Context) ([]DeviceEntry, error) {
-	conn, err := c.dialer.DialContext(ctx, N.NetworkTCP, c.serverAddr)
-	if err != nil {
-		return nil, err
-	}
-	defer conn.Close()
-	stopCloseOnCancel := closeConnOnContextDone(ctx, conn)
-	defer stopCloseOnCancel()
-	_ = conn.SetWriteDeadline(time.Now().Add(opExchangeWriteTimeout))
-	err = WriteOpHeader(conn, OpReqDevList, OpStatusOK)
-	_ = conn.SetWriteDeadline(time.Time{})
-	if err != nil {
-		return nil, E.Cause(err, "send OP_REQ_DEVLIST")
-	}
-	_ = conn.SetReadDeadline(time.Now().Add(opExchangeReadTimeout))
-	var header OpHeader
-	header, err = ReadOpHeader(conn)
-	if err != nil {
-		return nil, E.Cause(err, "read OP_REP_DEVLIST header")
-	}
-	if header.Version != ProtocolVersion {
-		return nil, E.New("unexpected reply version ", fmt.Sprintf("0x%04x", header.Version))
-	}
-	if header.Code != OpRepDevList || header.Status != OpStatusOK {
-		return nil, E.New("OP_REP_DEVLIST status=", header.Status, " code=", fmt.Sprintf("0x%04x", header.Code))
-	}
-	return ReadOpRepDevListBody(conn)
 }

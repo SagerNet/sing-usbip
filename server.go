@@ -1,15 +1,13 @@
-//go:build linux || (darwin && cgo) || windows
-
 package usbip
 
 import (
 	"context"
 	"fmt"
 	"net"
+	"slices"
 	"sync"
 	"time"
 
-	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
@@ -22,20 +20,36 @@ type ServerService struct {
 	logger        logger.ContextLogger
 	listen        ListenFunc
 	listenAddress M.Socksaddr
-	listener      net.Listener
-	matches       []DeviceMatch
+	listener      *ServerListener
 	host          ExportHost
 	ledger        *exportLedger
 
 	reconcileAccess sync.Mutex
 
-	sessionsAccess sync.Mutex
-	sessions       map[DataSession]struct{}
-	sessionsClosed bool
+	access    sync.Mutex
+	closed    bool
+	listeners map[*ServerListener]struct{}
+	sessions  map[DataSession]serverSession
+}
+
+type serverSession struct {
+	device   DeviceKey
+	listener *ServerListener
+}
+
+// ServerListener serves a selection of the devices exported by a ServerService.
+type ServerListener struct {
+	service  *ServerService
+	listener net.Listener
+	all      bool
+
+	access sync.Mutex
+	closed bool
+	filter func(DeviceKey) bool
 }
 
 func NewServerService(ctx context.Context, options ServerOptions) (*ServerService, error) {
-	if len(options.Devices) == 0 {
+	if len(options.Devices) == 0 && !options.AllDevices {
 		return nil, E.New("devices: at least one match is required")
 	}
 	for i, deviceMatch := range options.Devices {
@@ -47,8 +61,12 @@ func NewServerService(ctx context.Context, options ServerOptions) (*ServerServic
 	if serviceLogger == nil {
 		serviceLogger = logger.NOP()
 	}
+	matches := options.Devices
+	if options.AllDevices {
+		matches = nil
+	}
 	ctx, cancel := context.WithCancel(ctx)
-	host, err := newPlatformExportHost(ctx, serviceLogger, options.Devices)
+	host, err := newPlatformExportHost(ctx, serviceLogger, matches)
 	if err != nil {
 		cancel()
 		return nil, err
@@ -63,10 +81,10 @@ func newServerServiceWithHost(ctx context.Context, cancel context.CancelFunc, se
 		logger:        serviceLogger,
 		listen:        options.Listen,
 		listenAddress: options.ListenAddress,
-		matches:       options.Devices,
 		host:          host,
 		ledger:        newExportLedger(serviceLogger),
-		sessions:      make(map[DataSession]struct{}),
+		listeners:     make(map[*ServerListener]struct{}),
+		sessions:      make(map[DataSession]serverSession),
 	}
 }
 
@@ -93,9 +111,121 @@ func (s *ServerService) Start() (err error) {
 	if err != nil {
 		return err
 	}
-	go s.acceptLoop(tcpListener)
+	s.listener, err = s.serveListener(tcpListener, true, nil)
+	if err != nil {
+		return err
+	}
 	go s.eventLoop(events)
 	return nil
+}
+
+// AddListener serves the devices with the given busids on listener, sharing
+// device state and occupancy with every other listener of the service. The
+// service takes ownership of listener.
+func (s *ServerService) AddListener(listener net.Listener, busids []string) (*ServerListener, error) {
+	return s.serveListener(listener, false, busIDFilter(busids))
+}
+
+// AddFilteredListener takes ownership of listener. The filter must be safe
+// for concurrent calls and must not call back into the service.
+func (s *ServerService) AddFilteredListener(listener net.Listener, filter func(DeviceKey) bool) (*ServerListener, error) {
+	return s.serveListener(listener, false, filter)
+}
+
+func (s *ServerService) serveListener(listener net.Listener, all bool, filter func(DeviceKey) bool) (*ServerListener, error) {
+	serverListener := &ServerListener{
+		service:  s,
+		listener: listener,
+		all:      all,
+		filter:   filter,
+	}
+	s.access.Lock()
+	if s.closed {
+		s.access.Unlock()
+		_ = listener.Close()
+		return nil, E.New("service closed")
+	}
+	s.listeners[serverListener] = struct{}{}
+	s.access.Unlock()
+	go s.acceptLoop(serverListener)
+	return serverListener, nil
+}
+
+func busIDFilter(busids []string) func(DeviceKey) bool {
+	set := make(map[string]struct{}, len(busids))
+	for _, busid := range busids {
+		set[busid] = struct{}{}
+	}
+	return func(device DeviceKey) bool {
+		_, allowed := set[device.BusID]
+		return allowed
+	}
+}
+
+func (l *ServerListener) Addr() net.Addr {
+	return l.listener.Addr()
+}
+
+func (l *ServerListener) allows(device DeviceKey) bool {
+	l.access.Lock()
+	defer l.access.Unlock()
+	return !l.closed && (l.all || l.filter(device))
+}
+
+// SetBusIDs replaces the devices served on the listener; sessions of devices
+// that are no longer served are closed.
+func (l *ServerListener) SetBusIDs(busids []string) {
+	l.SetDeviceFilter(busIDFilter(busids))
+}
+
+// SetDeviceFilter changes the selection and disconnects excluded devices.
+// The filter has the same requirements as in AddFilteredListener.
+func (l *ServerListener) SetDeviceFilter(filter func(DeviceKey) bool) {
+	l.access.Lock()
+	l.filter = filter
+	l.access.Unlock()
+	l.service.ledger.RefreshListener(l)
+	l.service.closeListenerSessions(l)
+}
+
+func (s *ServerService) closeListenerSessions(listener *ServerListener) {
+	s.closeSessions(func(owner serverSession) bool {
+		return owner.listener == listener && !listener.allows(owner.device)
+	})
+}
+
+func (l *ServerListener) Close() error {
+	l.access.Lock()
+	if l.closed {
+		l.access.Unlock()
+		return nil
+	}
+	l.closed = true
+	l.access.Unlock()
+	err := l.listener.Close()
+	s := l.service
+	s.access.Lock()
+	delete(s.listeners, l)
+	s.access.Unlock()
+	for _, conn := range s.ledger.CloseSubscribers(l) {
+		_ = conn.Close()
+	}
+	s.closeListenerSessions(l)
+	return err
+}
+
+func (s *ServerService) closeSessions(match func(owner serverSession) bool) {
+	var sessions []DataSession
+	s.access.Lock()
+	for session, owner := range s.sessions {
+		if match(owner) {
+			sessions = append(sessions, session)
+		}
+	}
+	s.access.Unlock()
+	for _, session := range sessions {
+		_ = session.Close()
+	}
 }
 
 func (s *ServerService) Close() error {
@@ -103,18 +233,25 @@ func (s *ServerService) Close() error {
 		s.cancel()
 	}
 
-	s.sessionsAccess.Lock()
-	s.sessionsClosed = true
+	s.access.Lock()
+	s.closed = true
 	sessions := make([]DataSession, 0, len(s.sessions))
 	for session := range s.sessions {
 		sessions = append(sessions, session)
 	}
-	s.sessionsAccess.Unlock()
+	listeners := make([]net.Listener, 0, len(s.listeners))
+	for listener := range s.listeners {
+		listeners = append(listeners, listener.listener)
+	}
+	s.access.Unlock()
 
 	for _, conn := range s.ledger.CloseAllSubscribers() {
 		_ = conn.Close()
 	}
-	err := common.Close(s.listener)
+	var errs []error
+	for _, listener := range listeners {
+		errs = append(errs, listener.Close())
+	}
 
 	for _, session := range sessions {
 		_ = session.Close()
@@ -124,7 +261,7 @@ func (s *ServerService) Close() error {
 	defer s.reconcileAccess.Unlock()
 	_ = s.host.Close()
 	s.ledger.ResetForClose()
-	return err
+	return E.Errors(errs...)
 }
 
 func (s *ServerService) ListenAddr() net.Addr {
@@ -150,7 +287,6 @@ func (s *ServerService) listenTCP() (net.Listener, error) {
 		if err != nil {
 			return nil, err
 		}
-		s.listener = listener
 		return listener, nil
 	}
 	listenAddress := s.listenAddress
@@ -163,7 +299,6 @@ func (s *ServerService) listenTCP() (net.Listener, error) {
 		return nil, err
 	}
 	s.logger.Info("tcp server started at ", tcpListener.Addr())
-	s.listener = tcpListener
 	return tcpListener, nil
 }
 
@@ -187,43 +322,49 @@ func (s *ServerService) eventLoop(events <-chan struct{}) {
 func (s *ServerService) tearDownPreparedSession(busid string, session DataSession) {
 	_ = session.Close()
 	<-session.Done()
-	released := s.finishImport(busid)
-	if released {
-		err := s.reconcileAndBroadcast(true)
-		if err != nil {
-			s.logger.Debug("reconcile after ", busid, ": ", err)
-		}
-	}
+	s.finishImport(busid)
 }
 
-func (s *ServerService) finishImport(busid string) bool {
+func (s *ServerService) finishImport(busid string) {
 	s.reconcileAccess.Lock()
-	defer s.reconcileAccess.Unlock()
 	released, err := s.host.FinishImport(busid)
 	if err != nil {
 		s.logger.Debug("finish import ", busid, ": ", err)
 	}
 	s.ledger.ReleaseImport(busid, released)
-	return released
+	s.reconcileAccess.Unlock()
+	if !released {
+		return
+	}
+	err = s.reconcileAndBroadcast(true)
+	if err != nil {
+		s.logger.Debug("reconcile after ", busid, ": ", err)
+	}
 }
 
 func (s *ServerService) reconcileAndBroadcast(notify bool) error {
 	s.reconcileAccess.Lock()
-	defer s.reconcileAccess.Unlock()
 	if s.ctx.Err() != nil {
+		s.reconcileAccess.Unlock()
 		return nil
 	}
-	snapshot, released, err := s.host.Reconcile(s.ledger.IsReserved)
-	s.ledger.ApplyHostSnapshot(snapshot, released)
+	inventory, err := s.host.Reconcile(s.ledger.IsReserved)
+	s.ledger.ApplyHostSnapshot(inventory)
 	if notify {
 		s.ledger.BroadcastIfChanged()
 	} else {
 		s.ledger.SeedBroadcastState()
 	}
+	s.reconcileAccess.Unlock()
+	if len(inventory.Revoked) > 0 {
+		s.closeSessions(func(owner serverSession) bool {
+			return slices.Contains(inventory.Revoked, owner.device.BusID)
+		})
+	}
 	return err
 }
 
-func (s *ServerService) handleStandardConn(conn net.Conn, header OpHeader) {
+func (s *ServerService) handleStandardConn(conn net.Conn, listener *ServerListener, header OpHeader) {
 	closeConn := true
 	defer func() {
 		if closeConn {
@@ -232,7 +373,7 @@ func (s *ServerService) handleStandardConn(conn net.Conn, header OpHeader) {
 	}()
 	switch header.Code {
 	case OpReqDevList:
-		entries := s.buildDevListEntries()
+		entries := s.buildDevListEntries(listener)
 		err := WriteOpRepDevList(conn, entries)
 		if err != nil {
 			s.logger.Debug("write devlist: ", err)
@@ -244,13 +385,13 @@ func (s *ServerService) handleStandardConn(conn net.Conn, header OpHeader) {
 			break
 		}
 		_ = conn.SetReadDeadline(time.Time{})
-		closeConn = !s.handleImportBusID(conn, busid)
+		closeConn = !s.handleImportBusID(conn, listener, busid)
 	default:
 		s.logger.Debug(fmt.Sprintf("unknown opcode 0x%04x", header.Code))
 	}
 }
 
-func (s *ServerService) handleControlConn(conn net.Conn) {
+func (s *ServerService) handleControlConn(conn net.Conn, listener *ServerListener) {
 	defer conn.Close()
 	var reader controlReader
 	helloMessage, err := reader.read(conn)
@@ -268,7 +409,7 @@ func (s *ServerService) handleControlConn(conn net.Conn) {
 		return
 	}
 	_ = conn.SetReadDeadline(time.Time{})
-	sub := s.ledger.Subscribe(conn)
+	sub := s.ledger.Subscribe(conn, listener)
 	defer s.ledger.Unsubscribe(sub)
 	_ = conn.SetWriteDeadline(time.Now().Add(controlWriteTimeout))
 	err = writeControlMessage(conn, controlFrame{
@@ -300,7 +441,7 @@ func (s *ServerService) handleControlConn(conn net.Conn) {
 	}
 }
 
-func (s *ServerService) buildDevListEntries() []DeviceEntry {
+func (s *ServerService) buildDevListEntries(listener *ServerListener) []DeviceEntry {
 	exports := s.ledger.AvailableExports()
 	if len(exports) == 0 {
 		return nil
@@ -308,7 +449,7 @@ func (s *ServerService) buildDevListEntries() []DeviceEntry {
 	entries := make([]DeviceEntry, 0, len(exports))
 	for _, export := range exports {
 		snapshot := export.Snapshot(false)
-		if snapshot.State != DeviceStateIdle {
+		if snapshot.State != DeviceStateIdle || !listener.allows(entryDeviceKey(snapshot.Entry)) {
 			continue
 		}
 		entries = append(entries, snapshot.Entry)
@@ -316,31 +457,32 @@ func (s *ServerService) buildDevListEntries() []DeviceEntry {
 	return entries
 }
 
-func (s *ServerService) handleImportBusID(conn net.Conn, busid string) bool {
+func (s *ServerService) handleImportBusID(conn net.Conn, listener *ServerListener, busid string) bool {
 	s.reconcileAccess.Lock()
-	export, ok, reason := s.ledger.TryReserveForImport(busid)
+	export, device, status := s.ledger.TryReserveForImport(busid, listener)
 	s.reconcileAccess.Unlock()
-	if !ok {
-		s.logger.Info("import rejected (", busid, ": ", reason, ")")
-		_ = WriteOpRepImport(conn, OpRepImport, OpStatusError, nil)
+	if status != OpStatusOK {
+		s.logger.Info("import rejected (", (&ImportRejectedError{BusID: busid, Status: status}).Error(), ")")
+		_ = WriteOpRepImport(conn, OpRepImport, status, nil)
 		return false
 	}
-	return s.handleImportReserved(conn, busid, export)
+	return s.handleImportReserved(conn, listener, device, export)
 }
 
-func (s *ServerService) handleImportReserved(conn net.Conn, busid string, export Export) bool {
+func (s *ServerService) handleImportReserved(conn net.Conn, listener *ServerListener, device DeviceKey, export Export) bool {
+	busid := device.BusID
 	info, err := export.DeviceInfo()
 	if err != nil {
-		s.ledger.ReleaseImport(busid, false)
+		s.finishImport(busid)
 		s.logger.Warn("refresh ", busid, ": ", err)
-		_ = WriteOpRepImport(conn, OpRepImport, OpStatusError, nil)
+		_ = WriteOpRepImport(conn, OpRepImport, OpStatusDeviceError, nil)
 		return false
 	}
 	session, err := export.NewServerDataSession(s.ctx, conn)
 	if err != nil {
-		s.ledger.ReleaseImport(busid, false)
+		s.finishImport(busid)
 		s.logger.Warn("open data session ", busid, ": ", err)
-		_ = WriteOpRepImport(conn, OpRepImport, OpStatusError, nil)
+		_ = WriteOpRepImport(conn, OpRepImport, OpStatusDeviceError, nil)
 		return false
 	}
 	s.ledger.BroadcastIfChanged()
@@ -351,20 +493,20 @@ func (s *ServerService) handleImportReserved(conn net.Conn, busid string, export
 		return false
 	}
 
-	s.sessionsAccess.Lock()
-	if s.sessionsClosed {
-		s.sessionsAccess.Unlock()
+	s.access.Lock()
+	if s.closed || !listener.allows(device) || s.ledger.IsRevoked(busid) {
+		s.access.Unlock()
 		s.tearDownPreparedSession(busid, session)
 		return false
 	}
-	s.sessions[session] = struct{}{}
-	s.sessionsAccess.Unlock()
+	s.sessions[session] = serverSession{device: device, listener: listener}
+	s.access.Unlock()
 
 	err = session.Start()
 	if err != nil {
-		s.sessionsAccess.Lock()
+		s.access.Lock()
 		delete(s.sessions, session)
-		s.sessionsAccess.Unlock()
+		s.access.Unlock()
 		s.logger.Warn("start data session ", busid, ": ", err)
 		s.tearDownPreparedSession(busid, session)
 		return false
@@ -372,17 +514,11 @@ func (s *ServerService) handleImportReserved(conn net.Conn, busid string, export
 	s.logger.Info("attached ", busid, " to remote ", conn.RemoteAddr())
 	go func() {
 		<-session.Done()
-		s.sessionsAccess.Lock()
+		s.access.Lock()
 		delete(s.sessions, session)
-		s.sessionsAccess.Unlock()
+		s.access.Unlock()
 		_ = session.Close()
-		released := s.finishImport(busid)
-		if released {
-			err := s.reconcileAndBroadcast(true)
-			if err != nil {
-				s.logger.Debug("reconcile after ", busid, ": ", err)
-			}
-		}
+		s.finishImport(busid)
 	}()
 	return true
 }

@@ -396,10 +396,10 @@ func TestUSBIPLinuxReconcileReleaseRestoresOriginalDriver(t *testing.T) {
 	host := newLinuxExportHost(context.Background(), newTestLogger(t), []DeviceMatch{{BusID: gadget.busid}})
 	require.NoError(t, host.Start())
 
-	snapshot, released, err := host.Reconcile(func(string) bool { return false })
+	inventory, err := host.Reconcile(func(string) bool { return false })
 	require.NoError(t, err)
-	require.Empty(t, released)
-	_, exported := snapshot[gadget.busid]
+	require.Empty(t, inventory.Released)
+	_, exported := inventory.Exports[gadget.busid]
 	require.True(t, exported)
 
 	driver, err := currentDriver(gadget.busid)
@@ -407,10 +407,10 @@ func TestUSBIPLinuxReconcileReleaseRestoresOriginalDriver(t *testing.T) {
 	require.Equal(t, "usbip-host", driver)
 
 	host.matches = nil
-	snapshot, released, err = host.Reconcile(func(string) bool { return false })
+	inventory, err = host.Reconcile(func(string) bool { return false })
 	require.NoError(t, err)
-	require.Equal(t, []string{gadget.busid}, released)
-	require.Empty(t, snapshot)
+	require.Equal(t, []string{gadget.busid}, inventory.Released)
+	require.Empty(t, inventory.Exports)
 
 	driver, err = currentDriver(gadget.busid)
 	require.NoError(t, err)

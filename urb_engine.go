@@ -1,5 +1,3 @@
-//go:build linux || (darwin && cgo) || windows
-
 package usbip
 
 type URBEngine interface {

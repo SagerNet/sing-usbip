@@ -1,4 +1,4 @@
-//go:build !linux && !(darwin && cgo) && !windows
+//go:build !linux && !windows && !(darwin && cgo && (!ios || with_ios_usbhost))
 
 package usbip
 
@@ -6,32 +6,27 @@ import (
 	"context"
 
 	E "github.com/sagernet/sing/common/exceptions"
+	"github.com/sagernet/sing/common/logger"
 )
 
-type ServerService struct{}
+var errHostUnsupported = E.New("usb host backend is not available on this platform")
 
-func NewServerService(ctx context.Context, options ServerOptions) (*ServerService, error) {
-	return nil, E.New("usbip-server service is only supported on Linux, Windows, and macOS with CGO")
+func newPlatformExportHost(_ context.Context, _ logger.ContextLogger, _ []DeviceMatch) (ExportHost, error) {
+	return nil, errHostUnsupported
 }
 
-func (s *ServerService) Start() error {
-	return nil
+func newPlatformImportHost(_ logger.ContextLogger) (ImportHost, error) {
+	return nil, errHostUnsupported
 }
 
-func (s *ServerService) Close() error {
-	return nil
+func OpenLocalDevice(_ string, _ bool) (LocalDevice, error) {
+	return nil, errHostUnsupported
 }
 
-type ClientService struct{}
-
-func NewClientService(ctx context.Context, options ClientOptions) (*ClientService, error) {
-	return nil, E.New("usbip-client service is only supported on Linux, Windows, and macOS with CGO")
+func WatchLocalDevices(_ context.Context, _ func()) error {
+	return errHostUnsupported
 }
 
-func (c *ClientService) Start() error {
-	return nil
-}
-
-func (c *ClientService) Close() error {
-	return nil
+func ListLocalDevices() ([]LocalDeviceInfo, error) {
+	return nil, errHostUnsupported
 }

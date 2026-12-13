@@ -20,10 +20,10 @@ func TestDarwinStaleExportBroadcastsUnavailableUpdate(t *testing.T) {
 		entry:      entry,
 	}
 
-	ledger.ApplyHostSnapshot(map[string]Export{export.busid: export}, nil)
+	ledger.ApplyHostSnapshot(ExportInventory{Exports: map[string]Export{export.busid: export}})
 	ledger.SeedBroadcastState()
 
-	sub := ledger.Subscribe(nil)
+	sub := ledger.Subscribe(nil, &ServerListener{all: true})
 	select {
 	case <-sub.send:
 	case <-time.After(time.Second):
@@ -31,7 +31,6 @@ func TestDarwinStaleExportBroadcastsUnavailableUpdate(t *testing.T) {
 	}
 
 	export.stale = true
-	export.pendingRegistryID = 0x5678
 
 	if !ledger.BroadcastIfChanged() {
 		t.Fatal("expected stale darwin export to broadcast an update")
@@ -46,7 +45,7 @@ func TestDarwinStaleExportBroadcastsUnavailableUpdate(t *testing.T) {
 		require.Len(t, snapshot.Devices, 1)
 		require.Equal(t, export.busid, snapshot.Devices[0].BusID)
 		require.Equal(t, DeviceStateUnavailable, snapshot.Devices[0].State)
-		require.Equal(t, "device replaced", snapshot.Devices[0].StatusReason)
+		require.Equal(t, "device removed", snapshot.Devices[0].StatusReason)
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for unavailable update")
 	}

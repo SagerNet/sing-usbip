@@ -279,10 +279,10 @@ func classifyLinuxReconcile(current map[string]*linuxExport, desired map[string]
 	return plan
 }
 
-func (h *linuxExportHost) Reconcile(isReserved func(busid string) bool) (map[string]Export, []string, error) {
+func (h *linuxExportHost) Reconcile(isReserved func(busid string) bool) (ExportInventory, error) {
 	devices, err := listUSBDevices()
 	if err != nil {
-		return h.snapshotSelf(), nil, E.Cause(err, "enumerate usb devices")
+		return ExportInventory{Exports: h.snapshotSelf()}, E.Cause(err, "enumerate usb devices")
 	}
 	keys := make([]DeviceKey, len(devices))
 	for i := range devices {
@@ -294,7 +294,7 @@ func (h *linuxExportHost) Reconcile(isReserved func(busid string) bool) (map[str
 		}
 	}
 	desired := make(map[string]sysfsDevice)
-	for _, idx := range SelectMatches(h.matches, keys) {
+	for _, idx := range selectExportDevices(h.matches, keys) {
 		path := devices[idx].Path
 		isVHCIImport := strings.Contains(path, "vhci_hcd")
 		if !isVHCIImport {
@@ -308,7 +308,9 @@ func (h *linuxExportHost) Reconcile(isReserved func(busid string) bool) (map[str
 			continue
 		}
 		if devices[idx].DeviceClass == 0x09 {
-			h.logger.Warn("skip hub device ", devices[idx].BusID)
+			if h.matches != nil {
+				h.logger.Warn("skip hub device ", devices[idx].BusID)
+			}
 			continue
 		}
 		desired[devices[idx].BusID] = devices[idx]
@@ -392,7 +394,11 @@ func (h *linuxExportHost) Reconcile(isReserved func(busid string) bool) (map[str
 	h.exports = committed
 	h.access.Unlock()
 
-	return snapshotLinuxExports(committed), released, E.Errors(reconcileErrors...)
+	return ExportInventory{
+		Exports:  snapshotLinuxExports(committed),
+		Released: released,
+		Revoked:  plan.toStale,
+	}, E.Errors(reconcileErrors...)
 }
 
 func (h *linuxExportHost) FinishImport(busid string) (bool, error) {

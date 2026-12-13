@@ -4,7 +4,6 @@ package usbip
 
 import (
 	"context"
-	"fmt"
 	"maps"
 	"net"
 	"slices"
@@ -22,27 +21,6 @@ func newPlatformImportHost(logger logger.ContextLogger) (ImportHost, error) {
 	return &darwinImportHost{logger: logger}, nil
 }
 
-const darwinLocalDeviceIDPrefix = "darwin-registry:"
-
-func darwinStableID(registryID uint64) string {
-	return fmt.Sprintf("%s%016x", darwinLocalDeviceIDPrefix, registryID)
-}
-
-func ListLocalDevices() ([]LocalDeviceInfo, error) {
-	devices, err := darwinCopyUSBHostDevices()
-	if err != nil {
-		return nil, err
-	}
-	entries := make([]LocalDeviceInfo, 0, len(devices))
-	for i := range devices {
-		if devices[i].entry.Info.BDeviceClass == 0x09 {
-			continue
-		}
-		entries = append(entries, newLocalDeviceInfo(darwinStableID(devices[i].registryID), BackendIDDarwinIOKit, devices[i].entry))
-	}
-	return entries, nil
-}
-
 type darwinExportHost struct {
 	logger  logger.ContextLogger
 	matches []DeviceMatch
@@ -50,10 +28,8 @@ type darwinExportHost struct {
 	runCtx    context.Context
 	runCancel context.CancelFunc
 
-	access   sync.Mutex
-	exports  map[string]*darwinExport
-	watcher  *darwinUSBHostDeviceWatcher
-	eventsCh chan struct{}
+	access  sync.Mutex
+	exports map[string]*darwinExport
 }
 
 func newDarwinExportHost(ctx context.Context, logger logger.ContextLogger, matches []DeviceMatch) *darwinExportHost {
@@ -72,19 +48,9 @@ func (h *darwinExportHost) Start() error { return nil }
 func (h *darwinExportHost) Close() error {
 	h.runCancel()
 	h.access.Lock()
-	watcher := h.watcher
-	eventsCh := h.eventsCh
-	h.watcher = nil
-	h.eventsCh = nil
 	exports := h.exports
 	h.exports = make(map[string]*darwinExport)
 	h.access.Unlock()
-	if watcher != nil {
-		watcher.Close()
-	}
-	if eventsCh != nil {
-		close(eventsCh)
-	}
 	for _, export := range exports {
 		if export.device != nil {
 			export.device.Close()
@@ -94,55 +60,26 @@ func (h *darwinExportHost) Close() error {
 }
 
 func (h *darwinExportHost) Events() (<-chan struct{}, error) {
-	ch := make(chan struct{}, 1)
-	signal := func() {
-		select {
-		case ch <- struct{}{}:
-		default:
-		}
-	}
-	watcher, err := darwinWatchUSBHostDevices(signal)
-	if err != nil {
-		close(ch)
-		return nil, err
-	}
-	h.access.Lock()
-	h.watcher = watcher
-	h.eventsCh = ch
-	h.access.Unlock()
-	// An in-flight IOKit callback can still run signal until watcher.Close has
-	// drained the dispatch queue.
-	go func() {
-		<-h.runCtx.Done()
-		h.access.Lock()
-		takenWatcher := h.watcher
-		takenCh := h.eventsCh
-		h.watcher = nil
-		h.eventsCh = nil
-		h.access.Unlock()
-		if takenWatcher != nil {
-			takenWatcher.Close()
-		}
-		if takenCh != nil {
-			close(takenCh)
-		}
-	}()
-	return ch, nil
+	return darwinUSBHostEvents(h.runCtx)
 }
 
-func (h *darwinExportHost) Reconcile(isReserved func(busid string) bool) (map[string]Export, []string, error) {
+func (h *darwinExportHost) Reconcile(isReserved func(busid string) bool) (ExportInventory, error) {
 	devices, err := darwinCopyUSBHostDevices()
 	if err != nil {
-		return h.snapshotSelf(), nil, E.Cause(err, "enumerate IOUSBHost devices")
+		h.access.Lock()
+		defer h.access.Unlock()
+		return ExportInventory{Exports: snapshotDarwinExports(h.exports)}, E.Cause(err, "enumerate IOUSBHost devices")
 	}
 	keys := make([]DeviceKey, len(devices))
 	for i := range devices {
 		keys[i] = devices[i].key
 	}
 	desired := make(map[string]darwinUSBHostDeviceInfo)
-	for _, idx := range SelectMatches(h.matches, keys) {
+	for _, idx := range selectExportDevices(h.matches, keys) {
 		if devices[idx].entry.Info.BDeviceClass == 0x09 {
-			h.logger.Warn("skip hub device ", devices[idx].key.BusID)
+			if h.matches != nil {
+				h.logger.Warn("skip hub device ", devices[idx].key.BusID)
+			}
 			continue
 		}
 		desired[devices[idx].key.BusID] = devices[idx]
@@ -156,17 +93,20 @@ func (h *darwinExportHost) Reconcile(isReserved func(busid string) bool) (map[st
 	var (
 		toAdd           []*darwinExport
 		toRemove        []*darwinExport
-		toStale         []darwinStaleMark
+		toStale         []string
 		released        []string
 		reconcileErrors []error
 	)
 	for busid, info := range desired {
-		if export, ok := current[busid]; ok && export.registryID == info.registryID {
+		export, ok := current[busid]
+		if ok && export.registryID == info.registryID {
 			continue
 		}
-		if export, ok := current[busid]; ok {
+		if ok {
 			if isReserved(busid) {
-				toStale = append(toStale, darwinStaleMark{busid: busid, pendingRegistryID: info.registryID})
+				if !export.stale {
+					toStale = append(toStale, busid)
+				}
 				continue
 			}
 			toRemove = append(toRemove, export)
@@ -192,7 +132,9 @@ func (h *darwinExportHost) Reconcile(isReserved func(busid string) bool) (map[st
 			continue
 		}
 		if isReserved(busid) {
-			toStale = append(toStale, darwinStaleMark{busid: busid})
+			if !export.stale {
+				toStale = append(toStale, busid)
+			}
 			continue
 		}
 		toRemove = append(toRemove, export)
@@ -202,17 +144,10 @@ func (h *darwinExportHost) Reconcile(isReserved func(busid string) bool) (map[st
 
 	committed := make(map[string]*darwinExport, len(current)+len(toAdd))
 	maps.Copy(committed, current)
-	for _, mark := range toStale {
-		export, found := committed[mark.busid]
-		if !found {
-			continue
-		}
-		cloned := cloneDarwinExport(export)
+	for _, busid := range toStale {
+		cloned := cloneDarwinExport(committed[busid])
 		cloned.stale = true
-		if mark.pendingRegistryID != 0 {
-			cloned.pendingRegistryID = mark.pendingRegistryID
-		}
-		committed[mark.busid] = cloned
+		committed[busid] = cloned
 	}
 	for _, export := range toRemove {
 		delete(committed, export.busid)
@@ -230,7 +165,11 @@ func (h *darwinExportHost) Reconcile(isReserved func(busid string) bool) (map[st
 			export.device.Close()
 		}
 	}
-	return snapshotDarwinExports(committed), released, E.Errors(reconcileErrors...)
+	return ExportInventory{
+		Exports:  snapshotDarwinExports(committed),
+		Released: released,
+		Revoked:  toStale,
+	}, E.Errors(reconcileErrors...)
 }
 
 func (h *darwinExportHost) FinishImport(busid string) (bool, error) {
@@ -240,50 +179,13 @@ func (h *darwinExportHost) FinishImport(busid string) (bool, error) {
 		h.access.Unlock()
 		return false, nil
 	}
-	pending := export.pendingRegistryID
-	if pending == 0 {
-		delete(h.exports, busid)
-		h.access.Unlock()
-		if export.device != nil {
-			export.device.Close()
-		}
-		return true, nil
-	}
-	h.access.Unlock()
-
-	device, err := darwinOpenUSBHostDevice(pending, true)
-	if err != nil {
-		h.logger.Warn("re-capture ", busid, " (registry ", pending, "): ", err)
-		h.access.Lock()
-		delete(h.exports, busid)
-		h.access.Unlock()
-		if export.device != nil {
-			export.device.Close()
-		}
-		return true, nil
-	}
-	info := device.info
-	replacement := &darwinExport{
-		busid:      info.key.BusID,
-		registryID: info.registryID,
-		device:     device,
-		entry:      info.entry,
-		logger:     h.logger,
-	}
-	h.access.Lock()
-	h.exports[busid] = replacement
+	delete(h.exports, busid)
 	h.access.Unlock()
 	if export.device != nil {
 		export.device.Close()
 	}
-	h.logger.Info("re-exported ", busid, " through IOUSBHost re-capture (registry ", pending, ")")
+	h.logger.Info("released ", busid, " from IOUSBHost capture")
 	return true, nil
-}
-
-func (h *darwinExportHost) snapshotSelf() map[string]Export {
-	h.access.Lock()
-	defer h.access.Unlock()
-	return snapshotDarwinExports(h.exports)
 }
 
 func snapshotDarwinExports(exports map[string]*darwinExport) map[string]Export {
@@ -295,38 +197,22 @@ func snapshotDarwinExports(exports map[string]*darwinExport) map[string]Export {
 }
 
 func cloneDarwinExport(export *darwinExport) *darwinExport {
-	if export == nil {
-		return nil
-	}
 	clone := *export
 	clone.entry.Interfaces = slices.Clone(export.entry.Interfaces)
 	return &clone
 }
 
 type darwinExport struct {
-	busid             string
-	registryID        uint64
-	pendingRegistryID uint64
-	device            *darwinUSBHostDevice
-	entry             DeviceEntry
-	logger            logger.ContextLogger
-	stale             bool
-}
-
-type darwinStaleMark struct {
-	busid             string
-	pendingRegistryID uint64
+	busid      string
+	registryID uint64
+	device     *darwinUSBHostDevice
+	entry      DeviceEntry
+	logger     logger.ContextLogger
+	stale      bool
 }
 
 func (e *darwinExport) BusID() string {
 	return e.busid
-}
-
-func (e *darwinExport) staleReason() string {
-	if e.pendingRegistryID != 0 {
-		return "device replaced"
-	}
-	return "capture released"
 }
 
 func (e *darwinExport) Snapshot(busy bool) ExportSnapshot {
@@ -337,7 +223,7 @@ func (e *darwinExport) Snapshot(busy bool) ExportSnapshot {
 			Backend:      BackendIDDarwinIOKit,
 			StableID:     stableID,
 			State:        DeviceStateUnavailable,
-			StatusReason: e.staleReason(),
+			StatusReason: "device removed",
 		}
 	}
 	state := DeviceStateIdle

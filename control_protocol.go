@@ -1,5 +1,3 @@
-//go:build linux || (darwin && cgo) || windows
-
 package usbip
 
 import (
@@ -117,6 +115,10 @@ type ControlDeviceInfo struct {
 
 type controlDeviceSnapshot struct {
 	Devices []ControlDeviceInfo `json:"devices"`
+}
+
+func (d ControlDeviceInfo) deviceKey() DeviceKey {
+	return DeviceKey{BusID: d.BusID, VendorID: d.VendorID, ProductID: d.ProductID, Serial: d.Serial}
 }
 
 type controlReader struct {

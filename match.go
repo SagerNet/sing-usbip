@@ -1,5 +1,3 @@
-//go:build linux || (darwin && cgo) || windows
-
 package usbip
 
 import "slices"
@@ -48,4 +46,15 @@ func SelectMatches(patterns []DeviceMatch, keys []DeviceKey) []int {
 	}
 	slices.Sort(out)
 	return out
+}
+
+func selectExportDevices(matches []DeviceMatch, keys []DeviceKey) []int {
+	if matches == nil {
+		indices := make([]int, len(keys))
+		for i := range indices {
+			indices[i] = i
+		}
+		return indices
+	}
+	return SelectMatches(matches, keys)
 }

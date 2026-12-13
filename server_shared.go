@@ -1,5 +1,3 @@
-//go:build linux || (darwin && cgo) || windows
-
 package usbip
 
 import (
@@ -13,9 +11,9 @@ import (
 
 const serverHandshakeTimeout = 10 * time.Second
 
-func (s *ServerService) acceptLoop(ln net.Listener) {
+func (s *ServerService) acceptLoop(listener *ServerListener) {
 	for {
-		conn, err := ln.Accept()
+		conn, err := listener.listener.Accept()
 		if err != nil {
 			select {
 			case <-s.ctx.Done():
@@ -36,11 +34,11 @@ func (s *ServerService) acceptLoop(ln net.Listener) {
 			s.logger.Error("accept: ", err)
 			return
 		}
-		go s.dispatchConn(conn)
+		go s.dispatchConn(conn, listener)
 	}
 }
 
-func (s *ServerService) dispatchConn(conn net.Conn) {
+func (s *ServerService) dispatchConn(conn net.Conn, listener *ServerListener) {
 	cancelClose := closeConnOnContextDone(s.ctx, conn)
 	defer cancelClose()
 	_ = conn.SetReadDeadline(time.Now().Add(serverHandshakeTimeout))
@@ -52,10 +50,10 @@ func (s *ServerService) dispatchConn(conn net.Conn) {
 		return
 	}
 	if bytes.Equal(prefix[:], controlPreface[:]) {
-		s.handleControlConn(conn)
+		s.handleControlConn(conn, listener)
 		return
 	}
-	s.handleStandardConn(conn, ParseOpHeader(prefix[:]))
+	s.handleStandardConn(conn, listener, ParseOpHeader(prefix[:]))
 }
 
 func (s *ServerService) readControlConn(sub *exportSubscriber, done chan<- struct{}) {

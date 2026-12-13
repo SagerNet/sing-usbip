@@ -1,5 +1,3 @@
-//go:build linux || (darwin && cgo) || windows
-
 package usbip
 
 import (
@@ -10,9 +8,19 @@ import (
 type ExportHost interface {
 	Start() error
 	Close() error
-	Reconcile(isReserved func(busid string) bool) (snapshot map[string]Export, released []string, err error)
+	Reconcile(isReserved func(busid string) bool) (ExportInventory, error)
 	FinishImport(busid string) (released bool, err error)
 	Events() (<-chan struct{}, error)
+}
+
+// ExportInventory is the outcome of an ExportHost reconcile. Released busids
+// lost their export and are no longer reserved; Revoked busids are still
+// reserved, but their device is gone or replaced, so the data sessions using
+// them must end.
+type ExportInventory struct {
+	Exports  map[string]Export
+	Released []string
+	Revoked  []string
 }
 
 type ImportHost interface {

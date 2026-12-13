@@ -210,11 +210,11 @@ func (h *windowsExportHost) scheduleRecheck(after time.Duration) {
 	h.recheckTimer = time.AfterFunc(after, h.signalEvents)
 }
 
-func (h *windowsExportHost) Reconcile(isReserved func(busid string) bool) (map[string]Export, []string, error) {
+func (h *windowsExportHost) Reconcile(isReserved func(busid string) bool) (ExportInventory, error) {
 	devices, err := vboxusb.EnumerateUSBDevices()
 	if err != nil {
 		h.scheduleRecheck(windowsEnumerateRetryInterval)
-		return h.snapshotSelf(), nil, E.Cause(err, "windows usbip: enumerate USB devices")
+		return ExportInventory{Exports: h.snapshotSelf()}, E.Cause(err, "windows usbip: enumerate USB devices")
 	}
 
 	h.access.Lock()
@@ -241,10 +241,12 @@ func (h *windowsExportHost) Reconcile(isReserved func(busid string) bool) (map[s
 		keys = append(keys, key)
 	}
 	desired := make(map[string]vboxusb.USBDeviceInfo)
-	for _, idx := range SelectMatches(h.matches, keys) {
+	for _, idx := range selectExportDevices(h.matches, keys) {
 		info := present[keys[idx].BusID]
 		if info.DeviceClass == 0x09 {
-			h.logger.Warn("skip hub device ", info.BusID)
+			if h.matches != nil {
+				h.logger.Warn("skip hub device ", info.BusID)
+			}
 			continue
 		}
 		desired[info.BusID] = info
@@ -308,7 +310,7 @@ func (h *windowsExportHost) Reconcile(isReserved func(busid string) bool) (map[s
 	if graceRecheck > 0 {
 		h.scheduleRecheck(graceRecheck)
 	}
-	return h.snapshotSelf(), released, nil
+	return ExportInventory{Exports: h.snapshotSelf(), Released: released}, nil
 }
 
 func (h *windowsExportHost) FinishImport(busid string) (bool, error) {

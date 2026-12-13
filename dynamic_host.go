@@ -1,5 +1,3 @@
-//go:build linux || (darwin && cgo) || windows
-
 package usbip
 
 import (
@@ -65,7 +63,7 @@ func (h *DynamicHost) Events() (<-chan struct{}, error) {
 	return h.events, nil
 }
 
-func (h *DynamicHost) Reconcile(isReserved func(busid string) bool) (map[string]Export, []string, error) {
+func (h *DynamicHost) Reconcile(isReserved func(busid string) bool) (ExportInventory, error) {
 	h.access.Lock()
 	defer h.access.Unlock()
 	snapshot := make(map[string]Export, len(h.exports))
@@ -74,15 +72,19 @@ func (h *DynamicHost) Reconcile(isReserved func(busid string) bool) (map[string]
 		snapshot[busid] = export
 		current[busid] = struct{}{}
 	}
-	var released []string
+	var released, revoked []string
 	for busid := range h.lastKeys {
 		_, stillPresent := current[busid]
-		if !stillPresent {
+		switch {
+		case stillPresent:
+		case isReserved(busid):
+			revoked = append(revoked, busid)
+		default:
 			released = append(released, busid)
 		}
 	}
 	h.lastKeys = current
-	return snapshot, released, nil
+	return ExportInventory{Exports: snapshot, Released: released, Revoked: revoked}, nil
 }
 
 func (h *DynamicHost) FinishImport(busid string) (bool, error) {

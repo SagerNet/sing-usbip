@@ -1,5 +1,3 @@
-//go:build linux || (darwin && cgo) || windows
-
 package usbip
 
 import (
@@ -9,6 +7,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/logger"
 )
 
@@ -25,12 +24,14 @@ type exportLedger struct {
 	inventoryAccess sync.Mutex
 	exports         map[string]Export
 	busy            map[string]bool
+	revoked         map[string]bool
 }
 
 type exportSubscriber struct {
-	id   uint64
-	conn net.Conn
-	send chan controlMessage
+	id       uint64
+	conn     net.Conn
+	listener *ServerListener
+	send     chan controlMessage
 }
 
 const controlSubscriberSendBuffer = 16
@@ -43,6 +44,7 @@ func newExportLedger(logger logger.ContextLogger) *exportLedger {
 		stateListeners: make(map[uint64]func([]ControlDeviceInfo)),
 		exports:        make(map[string]Export),
 		busy:           make(map[string]bool),
+		revoked:        make(map[string]bool),
 	}
 }
 
@@ -92,11 +94,25 @@ func (l *exportLedger) AvailableExports() []Export {
 	return out
 }
 
-func (l *exportLedger) ApplyHostSnapshot(snapshot map[string]Export, released []string) {
+func (l *exportLedger) IsRevoked(busid string) bool {
+	var revoked bool
+	l.withInventoryRead(func() {
+		revoked = l.revoked[busid]
+	})
+	return revoked
+}
+
+func (l *exportLedger) ApplyHostSnapshot(inventory ExportInventory) {
 	l.withInventoryWriteQuiet(func() {
-		l.exports = snapshot
-		for _, busid := range released {
+		l.exports = inventory.Exports
+		for _, busid := range inventory.Released {
 			delete(l.busy, busid)
+			delete(l.revoked, busid)
+		}
+		for _, busid := range inventory.Revoked {
+			if l.busy[busid] {
+				l.revoked[busid] = true
+			}
 		}
 	})
 }
@@ -116,10 +132,8 @@ func (l *exportLedger) BroadcastIfChanged() bool {
 	}
 	l.state = nextState
 	devices := sortedControlDeviceInfoValues(nextState)
-	frame := controlFrame{Type: controlFrameDeviceSnapshot, Version: controlProtocolVersion}
-	payload := controlDeviceSnapshot{Devices: devices}
 	for _, sub := range l.subs {
-		l.enqueuePayload(sub, frame, payload)
+		l.enqueueSnapshot(sub, devices)
 	}
 	for _, listener := range l.stateListeners {
 		listener(devices)
@@ -149,35 +163,31 @@ func (l *exportLedger) RemoveStateListener(id uint64) {
 	l.broadcastAccess.Unlock()
 }
 
-func (l *exportLedger) TryReserveForImport(busid string) (Export, bool, string) {
-	var (
-		export Export
-		ok     bool
-		reason string
-	)
-	l.withInventoryWriteQuiet(func() {
-		current, found := l.exports[busid]
-		if !found {
-			reason = "unknown busid"
-			return
-		}
-		if l.busy[busid] {
-			reason = DeviceStateAttached.String()
-			return
-		}
-		l.busy[busid] = true
-		export = current
-		ok = true
-	})
-	if !ok {
-		return nil, false, reason
+func (l *exportLedger) TryReserveForImport(busid string, listener *ServerListener) (Export, DeviceKey, uint32) {
+	l.broadcastAccess.Lock()
+	device, found := l.state[busid]
+	l.broadcastAccess.Unlock()
+	key := device.deviceKey()
+	if !found || !listener.allows(key) {
+		return nil, DeviceKey{}, OpStatusNoDevice
 	}
-	return export, true, ""
+	l.inventoryAccess.Lock()
+	defer l.inventoryAccess.Unlock()
+	export, found := l.exports[busid]
+	if !found {
+		return nil, DeviceKey{}, OpStatusNoDevice
+	}
+	if l.busy[busid] {
+		return nil, DeviceKey{}, OpStatusDeviceBusy
+	}
+	l.busy[busid] = true
+	return export, key, OpStatusOK
 }
 
 func (l *exportLedger) ReleaseImport(busid string, removeExport bool) {
 	l.withInventoryWrite(func() bool {
 		delete(l.busy, busid)
+		delete(l.revoked, busid)
 		if removeExport {
 			delete(l.exports, busid)
 		}
@@ -185,21 +195,52 @@ func (l *exportLedger) ReleaseImport(busid string, removeExport bool) {
 	})
 }
 
-func (l *exportLedger) Subscribe(conn net.Conn) *exportSubscriber {
+func (l *exportLedger) Subscribe(conn net.Conn, listener *ServerListener) *exportSubscriber {
 	l.broadcastAccess.Lock()
 	defer l.broadcastAccess.Unlock()
 	l.nextSubID++
 	sub := &exportSubscriber{
-		id:   l.nextSubID,
-		conn: conn,
-		send: make(chan controlMessage, controlSubscriberSendBuffer),
+		id:       l.nextSubID,
+		conn:     conn,
+		listener: listener,
+		send:     make(chan controlMessage, controlSubscriberSendBuffer),
 	}
+	l.enqueueSnapshot(sub, sortedControlDeviceInfoValues(l.state))
+	l.subs[sub.id] = sub
+	return sub
+}
+
+func (l *exportLedger) RefreshListener(listener *ServerListener) {
+	l.broadcastAccess.Lock()
+	defer l.broadcastAccess.Unlock()
+	devices := sortedControlDeviceInfoValues(l.state)
+	for _, sub := range l.subs {
+		if sub.listener == listener {
+			l.enqueueSnapshot(sub, devices)
+		}
+	}
+}
+
+func (l *exportLedger) CloseSubscribers(listener *ServerListener) []net.Conn {
+	l.broadcastAccess.Lock()
+	defer l.broadcastAccess.Unlock()
+	var conns []net.Conn
+	for id, sub := range l.subs {
+		if sub.listener == listener {
+			conns = append(conns, sub.conn)
+			delete(l.subs, id)
+		}
+	}
+	return conns
+}
+
+func (l *exportLedger) enqueueSnapshot(sub *exportSubscriber, devices []ControlDeviceInfo) {
 	l.enqueuePayload(sub, controlFrame{
 		Type:    controlFrameDeviceSnapshot,
 		Version: controlProtocolVersion,
-	}, controlDeviceSnapshot{Devices: sortedControlDeviceInfoValues(l.state)})
-	l.subs[sub.id] = sub
-	return sub
+	}, controlDeviceSnapshot{Devices: common.Filter(devices, func(device ControlDeviceInfo) bool {
+		return sub.listener.allows(device.deviceKey())
+	})})
 }
 
 func (l *exportLedger) Unsubscribe(sub *exportSubscriber) {
@@ -223,6 +264,7 @@ func (l *exportLedger) ResetForClose() {
 	l.withInventoryWriteQuiet(func() {
 		l.exports = make(map[string]Export)
 		l.busy = make(map[string]bool)
+		l.revoked = make(map[string]bool)
 	})
 }
 

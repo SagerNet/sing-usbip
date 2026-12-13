@@ -1,9 +1,10 @@
-//go:build darwin && !ios && cgo
+//go:build darwin && cgo && (!ios || with_ios_usbhost)
 
 package usbip
 
 import (
 	"context"
+	"fmt"
 	"strconv"
 	"strings"
 
@@ -17,11 +18,36 @@ type darwinLocalDevice struct {
 	engine   *darwinIOUSBHostEngine
 }
 
+const darwinLocalDeviceIDPrefix = "darwin-registry:"
+
+func darwinStableID(registryID uint64) string {
+	return fmt.Sprintf("%s%016x", darwinLocalDeviceIDPrefix, registryID)
+}
+
+func ListLocalDevices() ([]LocalDeviceInfo, error) {
+	devices, err := darwinCopyUSBHostDevices()
+	if err != nil {
+		return nil, err
+	}
+	entries := make([]LocalDeviceInfo, 0, len(devices))
+	for i := range devices {
+		if devices[i].entry.Info.BDeviceClass == 0x09 {
+			continue
+		}
+		entries = append(entries, newLocalDeviceInfo(darwinStableID(devices[i].registryID), BackendIDDarwinIOKit, devices[i].entry))
+	}
+	return entries, nil
+}
+
 func OpenLocalDevice(id string, capture bool) (LocalDevice, error) {
 	registryID, err := resolveDarwinLocalDeviceID(id)
 	if err != nil {
 		return nil, err
 	}
+	return openDarwinLocalDevice(registryID, capture)
+}
+
+func openDarwinLocalDevice(registryID uint64, capture bool) (*darwinLocalDevice, error) {
 	device, err := darwinOpenUSBHostDevice(registryID, capture)
 	if err != nil {
 		return nil, err

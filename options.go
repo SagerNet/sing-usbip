@@ -25,6 +25,7 @@ func (m DeviceMatch) IsZero() bool {
 type ServerOptions struct {
 	Logger        logger.ContextLogger
 	Devices       []DeviceMatch
+	AllDevices    bool
 	Listen        ListenFunc
 	ListenAddress M.Socksaddr
 }

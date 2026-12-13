@@ -1,18 +1,80 @@
-#include <TargetConditionals.h>
-
-#if TARGET_OS_OSX
+//go:build cgo && (!ios || with_ios_usbhost)
 
 #import "usbhost_darwin.h"
+#import "usbhost_darwin_internal.h"
 
-#import <Foundation/Foundation.h>
 #import <IOKit/IOKitLib.h>
-#import <IOKit/usb/IOUSBHostFamilyDefinitions.h>
-#import <IOUSBHost/AppleUSBDescriptorParsing.h>
 #import <dispatch/dispatch.h>
-#import <mach/mach_time.h>
 #import <os/lock.h>
 #import <stdlib.h>
 #import <string.h>
+
+#if TARGET_OS_OSX
+#import <IOUSBHost/IOUSBHost.h>
+
+#define BOX_USBHOST_CLASS(name) name
+#define box_usbhost_control_timeout() IOUSBHostDefaultControlCompletionTimeout
+
+static bool box_usbhost_load(char **error_out) {
+	return true;
+}
+#else
+#import "iousbhost_sdk.h"
+
+#import <dlfcn.h>
+#import <objc/runtime.h>
+
+#define BOX_USBHOST_CLASS(name) ((Class)objc_getClass(#name))
+
+static void *box_usbhost_handle;
+static const char *box_usbhost_load_error;
+static NSTimeInterval box_usbhost_default_control_timeout;
+
+static bool box_usbhost_load(char **error_out) {
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{
+		box_usbhost_handle = dlopen("/System/Library/PrivateFrameworks/IOUSBHost.framework/IOUSBHost", RTLD_NOW);
+		if (box_usbhost_handle == NULL) {
+			box_usbhost_load_error = strdup(dlerror());
+			return;
+		}
+		const NSTimeInterval *timeout = dlsym(box_usbhost_handle, "IOUSBHostDefaultControlCompletionTimeout");
+		box_usbhost_default_control_timeout = timeout != NULL ? *timeout : 5;
+	});
+	if (box_usbhost_handle == NULL) {
+		box_set_error_string(error_out, [NSString stringWithFormat:@"load IOUSBHost: %s", box_usbhost_load_error]);
+		return false;
+	}
+	return true;
+}
+
+static NSTimeInterval box_usbhost_control_timeout(void) {
+	return box_usbhost_default_control_timeout;
+}
+
+// AppleUSBHostDeviceUserClient (IOServiceOpen type 1) selector 12,
+// ReEnumerateDevice: the capture option terminates every driver of the device
+// and its interfaces, the release option resets the device so system drivers
+// match again. Both require euid 0. Capture through IOUSBHostObjectInit-
+// OptionsDeviceCapture is rejected by the iOS kernel.
+enum {
+	box_usbhost_legacy_user_client_type = 1,
+	box_usbhost_legacy_reenumerate_selector = 12,
+	box_usbhost_reenumerate_capture = 0x40000000,
+	box_usbhost_reenumerate_release = 0x20000000,
+};
+
+static kern_return_t box_usbhost_reenumerate(io_service_t service, uint64_t options) {
+	io_connect_t connect = IO_OBJECT_NULL;
+	kern_return_t kr = IOServiceOpen(service, mach_task_self(), box_usbhost_legacy_user_client_type, &connect);
+	if (kr != KERN_SUCCESS) {
+		return kr;
+	}
+	kr = IOConnectCallScalarMethod(connect, box_usbhost_legacy_reenumerate_selector, &options, 1, NULL, NULL);
+	IOServiceClose(connect);
+	return kr;
+}
+#endif
 
 @interface BoxUSBHostDevice : NSObject {
 	os_unfair_lock _stateLock;
@@ -20,6 +82,7 @@
 @property(nonatomic, strong) IOUSBHostDevice *device;
 @property(nonatomic, strong) NSMutableArray<IOUSBHostInterface *> *interfaces;
 @property(nonatomic, strong) NSMutableDictionary<NSNumber *, IOUSBHostPipe *> *pipes;
+@property(nonatomic, assign) io_service_t capturedService;
 - (void)withStateLock:(NS_NOESCAPE void (^)(void))block;
 @end
 
@@ -38,14 +101,6 @@
 }
 @end
 
-@interface BoxUSBHostController : NSObject
-@property(nonatomic, strong) IOUSBHostControllerInterface *controller;
-@property(nonatomic, assign) uintptr_t ref;
-@end
-
-@implementation BoxUSBHostController
-@end
-
 struct box_usbhost_device {
 	void *object;
 };
@@ -58,36 +113,11 @@ struct box_usbhost_device_watcher {
 	uintptr_t ref;
 };
 
-struct box_usbhost_controller {
-	void *object;
-	void *queue;
-};
-
-struct box_usbhost_device_sm {
-	void *object;
-};
-
-struct box_usbhost_endpoint_sm {
-	void *object;
-};
-
 static BoxUSBHostDevice *box_device(box_usbhost_device_t *device) {
 	return device == NULL ? nil : (__bridge BoxUSBHostDevice *)device->object;
 }
 
-static BoxUSBHostController *box_controller(box_usbhost_controller_t *controller) {
-	return controller == NULL ? nil : (__bridge BoxUSBHostController *)controller->object;
-}
-
-static IOUSBHostCIDeviceStateMachine *box_device_sm(box_usbhost_device_sm_t *device) {
-	return device == NULL ? nil : (__bridge IOUSBHostCIDeviceStateMachine *)device->object;
-}
-
-static IOUSBHostCIEndpointStateMachine *box_endpoint_sm(box_usbhost_endpoint_sm_t *endpoint) {
-	return endpoint == NULL ? nil : (__bridge IOUSBHostCIEndpointStateMachine *)endpoint->object;
-}
-
-static void box_set_error_string(char **error_out, NSString *message) {
+void box_set_error_string(char **error_out, NSString *message) {
 	if (error_out == NULL || *error_out != NULL) {
 		return;
 	}
@@ -95,7 +125,7 @@ static void box_set_error_string(char **error_out, NSString *message) {
 	*error_out = strdup(utf8 != NULL ? utf8 : "unknown error");
 }
 
-static void box_set_error_from_nserror(char **error_out, NSString *prefix, NSError *error) {
+void box_set_error_from_nserror(char **error_out, NSString *prefix, NSError *error) {
 	if (error == nil) {
 		box_set_error_string(error_out, prefix);
 		return;
@@ -118,7 +148,7 @@ void box_usbhost_free_error(char *error) {
 // destroy], ...) so the drain converges; otherwise new blocks could keep
 // arriving. After this returns, the Go-side cgo.Handle paired with the
 // callbacks is safe to Delete.
-static void box_usbhost_drain_and_release_queue(void **queue_slot) {
+void box_usbhost_drain_and_release_queue(void **queue_slot) {
 	if (queue_slot == NULL || *queue_slot == NULL) {
 		return;
 	}
@@ -130,7 +160,7 @@ static void box_usbhost_drain_and_release_queue(void **queue_slot) {
 }
 
 static CFMutableDictionaryRef box_usbhost_device_matching_dictionary(void) {
-	return [IOUSBHostDevice createMatchingDictionaryWithVendorID:nil
+	return [BOX_USBHOST_CLASS(IOUSBHostDevice) createMatchingDictionaryWithVendorID:nil
 	                                                  productID:nil
 	                                                  bcdDevice:nil
 	                                                deviceClass:nil
@@ -198,25 +228,12 @@ static uint32_t box_usbip_speed(uint32_t apple_speed) {
 	}
 }
 
-static IOUSBHostCIDeviceSpeed box_ci_speed(uint32_t usbip_speed) {
-	switch (usbip_speed) {
-	case 1:
-		return IOUSBHostCIDeviceSpeedLow;
-	case 2:
-		return IOUSBHostCIDeviceSpeedFull;
-	case 3:
-		return IOUSBHostCIDeviceSpeedHigh;
-	case 5:
-		return IOUSBHostCIDeviceSpeedSuper;
-	case 6:
-		return IOUSBHostCIDeviceSpeedSuperPlus;
-	default:
-		return IOUSBHostCIDeviceSpeedFull;
-	}
-}
-
 static void box_fill_busid(box_usbhost_device_info_t *info) {
+#if TARGET_OS_OSX
 	snprintf(info->busid, sizeof(info->busid), "mac-%08x", info->location_id);
+#else
+	snprintf(info->busid, sizeof(info->busid), "ios-%08x", info->location_id);
+#endif
 }
 
 static void box_fill_path(io_service_t service, box_usbhost_device_info_t *info) {
@@ -227,29 +244,63 @@ static void box_fill_path(io_service_t service, box_usbhost_device_info_t *info)
 	}
 }
 
+static void box_fill_registry_interfaces(io_service_t service, box_usbhost_device_info_t *info) {
+	io_iterator_t iterator = IO_OBJECT_NULL;
+	if (IORegistryEntryGetChildIterator(service, kIOServicePlane, &iterator) != KERN_SUCCESS) {
+		return;
+	}
+	uint8_t numbers[BOX_USBHOST_MAX_INTERFACES];
+	io_service_t child = IO_OBJECT_NULL;
+	while ((child = IOIteratorNext(iterator)) != IO_OBJECT_NULL) {
+		if (IOObjectConformsTo(child, "IOUSBHostInterface") && info->interface_count < BOX_USBHOST_MAX_INTERFACES) {
+			uint8_t number = (uint8_t)box_number_property(child, @kUSBHostMatchingPropertyInterfaceNumber);
+			size_t index = info->interface_count;
+			while (index > 0 && numbers[index - 1] > number) {
+				numbers[index] = numbers[index - 1];
+				info->interfaces[index] = info->interfaces[index - 1];
+				index--;
+			}
+			numbers[index] = number;
+			info->interfaces[index] = (box_usbhost_interface_info_t){
+				.class_id = (uint8_t)box_number_property(child, @kUSBHostMatchingPropertyInterfaceClass),
+				.subclass_id = (uint8_t)box_number_property(child, @kUSBHostMatchingPropertyInterfaceSubClass),
+				.protocol_id = (uint8_t)box_number_property(child, @kUSBHostMatchingPropertyInterfaceProtocol),
+			};
+			info->interface_count++;
+		}
+		IOObjectRelease(child);
+	}
+	IOObjectRelease(iterator);
+}
+
 static void box_fill_registry_info(io_service_t service, box_usbhost_device_info_t *info) {
 	memset(info, 0, sizeof(*info));
 	uint64_t registry_id = 0;
 	IORegistryEntryGetRegistryEntryID(service, &registry_id);
 	info->registry_id = registry_id;
-	info->location_id = box_number_property(service, IOUSBHostPropertyKeyLocationID);
+	info->location_id = box_number_property(service, @kUSBHostPropertyLocationID);
 	info->busnum = (info->location_id >> 24) & 0xff;
 	if (info->busnum == 0) {
 		info->busnum = 1;
 	}
-	info->devnum = (uint32_t)(registry_id & 0xffff);
-	info->speed = box_usbip_speed(box_number_property(service, IOUSBHostMatchingPropertyKeySpeed));
-	info->vendor_id = (uint16_t)box_number_property(service, IOUSBHostMatchingPropertyKeyVendorID);
-	info->product_id = (uint16_t)box_number_property(service, IOUSBHostMatchingPropertyKeyProductID);
-	info->bcd_device = (uint16_t)box_number_property(service, IOUSBHostMatchingPropertyKeyDeviceReleaseNumber);
-	info->class_id = (uint8_t)box_number_property(service, IOUSBHostMatchingPropertyKeyDeviceClass);
-	info->subclass_id = (uint8_t)box_number_property(service, IOUSBHostMatchingPropertyKeyDeviceSubClass);
-	info->protocol_id = (uint8_t)box_number_property(service, IOUSBHostMatchingPropertyKeyDeviceProtocol);
-	info->configuration_value = (uint8_t)box_number_property(service, IOUSBHostDevicePropertyKeyCurrentConfiguration);
-	box_string_property(service, IOUSBHostDevicePropertyKeySerialNumberString, info->serial, sizeof(info->serial));
+	info->devnum = box_number_property(service, @kUSBHostDevicePropertyAddress);
+	if (info->devnum == 0) {
+		info->devnum = (uint32_t)(registry_id & 0xffff);
+	}
+	info->speed = box_usbip_speed(box_number_property(service, @kUSBHostMatchingPropertySpeed));
+	info->vendor_id = (uint16_t)box_number_property(service, @kUSBHostMatchingPropertyVendorID);
+	info->product_id = (uint16_t)box_number_property(service, @kUSBHostMatchingPropertyProductID);
+	info->bcd_device = (uint16_t)box_number_property(service, @kUSBHostMatchingPropertyDeviceReleaseNumber);
+	info->class_id = (uint8_t)box_number_property(service, @kUSBHostMatchingPropertyDeviceClass);
+	info->subclass_id = (uint8_t)box_number_property(service, @kUSBHostMatchingPropertyDeviceSubClass);
+	info->protocol_id = (uint8_t)box_number_property(service, @kUSBHostMatchingPropertyDeviceProtocol);
+	info->configuration_value = (uint8_t)box_number_property(service, @kUSBHostDevicePropertyCurrentConfiguration);
+	info->num_configurations = (uint8_t)box_number_property(service, @kUSBHostDevicePropertyNumConfigs);
+	box_string_property(service, @kUSBHostDevicePropertySerialNumberString, info->serial, sizeof(info->serial));
 	box_string_property(service, @kUSBHostDevicePropertyProductString, info->product, sizeof(info->product));
 	box_fill_busid(info);
 	box_fill_path(service, info);
+	box_fill_registry_interfaces(service, info);
 }
 
 static void box_fill_interface_info_from_descriptor(box_usbhost_device_info_t *info, const IOUSBInterfaceDescriptor *descriptor) {
@@ -303,7 +354,7 @@ static void box_load_interfaces(BoxUSBHostDevice *box) {
 			continue;
 		}
 		NSError *error = nil;
-		IOUSBHostInterface *interface = [[IOUSBHostInterface alloc] initWithIOService:child
+		IOUSBHostInterface *interface = [[BOX_USBHOST_CLASS(IOUSBHostInterface) alloc] initWithIOService:child
 		                                                                      options:IOUSBHostObjectInitOptionsNone
 		                                                                        queue:nil
 		                                                                        error:&error
@@ -405,7 +456,12 @@ static BOOL box_request_is_clear_endpoint_halt(IOUSBDeviceRequest request) {
 }
 
 static BOOL box_handle_set_configuration(BoxUSBHostDevice *box, IOUSBDeviceRequest request, NSError **error) {
-	BOOL ok = [box.device configureWithValue:request.wValue matchInterfaces:YES error:error];
+#if TARGET_OS_OSX
+	BOOL matchInterfaces = YES;
+#else
+	BOOL matchInterfaces = NO;
+#endif
+	BOOL ok = [box.device configureWithValue:request.wValue matchInterfaces:matchInterfaces error:error];
 	if (ok) {
 		box_refresh_interfaces(box);
 	}
@@ -431,7 +487,7 @@ static BOOL box_handle_set_interface(BoxUSBHostDevice *box, IOUSBDeviceRequest r
 static BOOL box_handle_clear_endpoint_halt(BoxUSBHostDevice *box, IOUSBDeviceRequest request, NSError **error) {
 	uint8_t endpoint = (uint8_t)(request.wIndex & 0xff);
 	if ((endpoint & kIOUSBEndpointDescriptorNumber) == 0) {
-		return [box.device sendDeviceRequest:request data:nil bytesTransferred:NULL completionTimeout:IOUSBHostDefaultControlCompletionTimeout error:error];
+		return [box.device sendDeviceRequest:request data:nil bytesTransferred:NULL completionTimeout:box_usbhost_control_timeout() error:error];
 	}
 	IOUSBHostPipe *pipe = box_pipe_for_endpoint(box, endpoint);
 	if (pipe == nil) {
@@ -451,7 +507,7 @@ static BOOL box_dispatch_control_request(BoxUSBHostDevice *box, IOUSBDeviceReque
 	if (box_request_is_clear_endpoint_halt(request)) {
 		return box_handle_clear_endpoint_halt(box, request, error);
 	}
-	return [box.device sendDeviceRequest:request data:payload bytesTransferred:actual completionTimeout:IOUSBHostDefaultControlCompletionTimeout error:error];
+	return [box.device sendDeviceRequest:request data:payload bytesTransferred:actual completionTimeout:box_usbhost_control_timeout() error:error];
 }
 
 bool box_usbhost_copy_devices(box_usbhost_device_list_t *out, char **error_out) {
@@ -460,6 +516,9 @@ bool box_usbhost_copy_devices(box_usbhost_device_list_t *out, char **error_out) 
 		return false;
 	}
 	memset(out, 0, sizeof(*out));
+	if (!box_usbhost_load(error_out)) {
+		return false;
+	}
 	@autoreleasepool {
 		CFMutableDictionaryRef matching = box_usbhost_device_matching_dictionary();
 		io_iterator_t iterator = IO_OBJECT_NULL;
@@ -501,6 +560,9 @@ void box_usbhost_device_list_free(box_usbhost_device_list_t *list) {
 }
 
 box_usbhost_device_watcher_t *box_usbhost_device_watcher_create(uintptr_t ref, char **error_out) {
+	if (!box_usbhost_load(error_out)) {
+		return NULL;
+	}
 	@autoreleasepool {
 		box_usbhost_device_watcher_t *watcher = calloc(1, sizeof(*watcher));
 		if (watcher == NULL) {
@@ -579,6 +641,9 @@ box_usbhost_device_t *box_usbhost_device_open(uint64_t registry_id, bool capture
 		if (status_out != NULL) {
 			*status_out = 0;
 		}
+		if (!box_usbhost_load(error_out)) {
+			return NULL;
+		}
 		CFMutableDictionaryRef matching = IORegistryEntryIDMatching(registry_id);
 		io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, matching);
 		if (service == IO_OBJECT_NULL) {
@@ -588,14 +653,34 @@ box_usbhost_device_t *box_usbhost_device_open(uint64_t registry_id, bool capture
 		box_usbhost_device_info_t info;
 		box_fill_registry_info(service, &info);
 		NSError *error = nil;
+#if TARGET_OS_OSX
 		IOUSBHostObjectInitOptions options = capture ? IOUSBHostObjectInitOptionsDeviceCapture : IOUSBHostObjectInitOptionsNone;
-		IOUSBHostDevice *host_device = [[IOUSBHostDevice alloc] initWithIOService:service
-		                                                                   options:options
-		                                                                     queue:nil
-		                                                                     error:&error
-		                                                           interestHandler:nil];
-		IOObjectRelease(service);
+#else
+		IOUSBHostObjectInitOptions options = IOUSBHostObjectInitOptionsNone;
+		if (capture) {
+			kern_return_t kr = box_usbhost_reenumerate(service, box_usbhost_reenumerate_capture);
+			if (kr != KERN_SUCCESS) {
+				IOObjectRelease(service);
+				if (status_out != NULL) {
+					*status_out = kr;
+				}
+				box_set_error_string(error_out, [NSString stringWithFormat:@"capture IOUSBHostDevice: 0x%x", kr]);
+				return NULL;
+			}
+		}
+#endif
+		IOUSBHostDevice *host_device = [[BOX_USBHOST_CLASS(IOUSBHostDevice) alloc] initWithIOService:service
+		                                                                                     options:options
+		                                                                                       queue:nil
+		                                                                                       error:&error
+		                                                                             interestHandler:nil];
 		if (host_device == nil) {
+#if !TARGET_OS_OSX
+			if (capture) {
+				box_usbhost_reenumerate(service, box_usbhost_reenumerate_release);
+			}
+#endif
+			IOObjectRelease(service);
 			if (status_out != NULL) {
 				*status_out = (int32_t)(error != nil ? error.code : kIOReturnError);
 			}
@@ -604,6 +689,15 @@ box_usbhost_device_t *box_usbhost_device_open(uint64_t registry_id, bool capture
 		}
 		BoxUSBHostDevice *box = [[BoxUSBHostDevice alloc] init];
 		box.device = host_device;
+#if TARGET_OS_OSX
+		IOObjectRelease(service);
+#else
+		if (capture) {
+			box.capturedService = service;
+		} else {
+			IOObjectRelease(service);
+		}
+#endif
 		box.pipes = [NSMutableDictionary dictionary];
 		box_load_interfaces(box);
 		box_fill_info_from_device(box, &info);
@@ -620,6 +714,12 @@ void box_usbhost_device_close(box_usbhost_device_t *device) {
 	BoxUSBHostDevice *box = box_device(device);
 	if (box != nil) {
 		[box.device destroy];
+#if !TARGET_OS_OSX
+		if (box.capturedService != IO_OBJECT_NULL) {
+			box_usbhost_reenumerate(box.capturedService, box_usbhost_reenumerate_release);
+			IOObjectRelease(box.capturedService);
+		}
+#endif
 		CFBridgingRelease(device->object);
 	}
 	free(device);
@@ -792,343 +892,3 @@ bool box_usbhost_device_abort_endpoint(box_usbhost_device_t *device, uint8_t end
 	}
 	return ok;
 }
-
-box_usbhost_controller_t *box_usbhost_controller_create(uintptr_t ref, uint8_t port_count, uint32_t speed, char **error_out) {
-	@autoreleasepool {
-		if (port_count == 0 || port_count > 15) {
-			box_set_error_string(error_out, @"IOUSBHostControllerInterface: invalid port count");
-			return NULL;
-		}
-		NSMutableData *capabilities = [NSMutableData data];
-		IOUSBHostCIMessage controller_capabilities = {
-			.control = (IOUSBHostCIMessageTypeControllerCapabilities << IOUSBHostCIMessageControlTypePhase)
-				| IOUSBHostCIMessageControlNoResponse
-				| IOUSBHostCIMessageControlValid
-				| (port_count << IOUSBHostCICapabilitiesMessageControlPortCountPhase),
-			.data0 = (1 << IOUSBHostCICapabilitiesMessageData0CommandTimeoutThresholdPhase)
-				| (2 << IOUSBHostCICapabilitiesMessageData0ConnectionLatencyPhase),
-			.data1 = 0,
-		};
-		[capabilities appendBytes:&controller_capabilities length:sizeof(controller_capabilities)];
-		for (uint8_t port = 1; port <= port_count; port++) {
-			IOUSBHostCIMessage port_capabilities = {
-				.control = (IOUSBHostCIMessageTypePortCapabilities << IOUSBHostCIMessageControlTypePhase)
-					| IOUSBHostCIMessageControlNoResponse
-					| IOUSBHostCIMessageControlValid
-					| (port << IOUSBHostCIPortCapabilitiesMessageControlPortNumberPhase),
-				.data0 = (125 << IOUSBHostCIPortCapabilitiesMessageData0MaxPowerPhase),
-				.data1 = 0,
-			};
-			[capabilities appendBytes:&port_capabilities length:sizeof(port_capabilities)];
-		}
-		IOUSBHostControllerInterfaceCommandHandler command_handler = ^(IOUSBHostControllerInterface *controller, IOUSBHostCIMessage command) {
-			box_usbip_darwin_controller_command(ref, command);
-		};
-		IOUSBHostControllerInterfaceDoorbellHandler doorbell_handler = ^(IOUSBHostControllerInterface *controller, IOUSBHostCIDoorbell *doorbells, uint32_t count) {
-			for (uint32_t i = 0; i < count; i++) {
-				box_usbip_darwin_controller_doorbell(ref, doorbells[i]);
-			}
-		};
-		dispatch_queue_t queue = dispatch_queue_create("io.nekohasekai.sing-usbip.usbhost-controller", DISPATCH_QUEUE_SERIAL);
-		NSError *error = nil;
-		IOUSBHostControllerInterface *controller = [[IOUSBHostControllerInterface alloc] initWithCapabilities:capabilities
-		                                                                                                queue:queue
-		                                                                                      interruptRateHz:0
-		                                                                                                error:&error
-		                                                                                       commandHandler:command_handler
-		                                                                                      doorbellHandler:doorbell_handler
-		                                                                                      interestHandler:NULL];
-		if (controller == nil || error.code != KERN_SUCCESS) {
-			box_set_error_from_nserror(error_out, @"IOUSBHostControllerInterface initWithCapabilities", error);
-			return NULL;
-		}
-		BoxUSBHostController *box = [[BoxUSBHostController alloc] init];
-		box.controller = controller;
-		box.ref = ref;
-		box_usbhost_controller_t *handle = calloc(1, sizeof(*handle));
-		handle->object = (void *)CFBridgingRetain(box);
-		handle->queue = (void *)CFBridgingRetain(queue);
-		return handle;
-	}
-}
-
-void box_usbhost_controller_destroy(box_usbhost_controller_t *controller) {
-	if (controller == NULL) {
-		return;
-	}
-	BoxUSBHostController *box = box_controller(controller);
-	if (box != nil) {
-		[box.controller destroy];
-	}
-	// Drain the serial command/doorbell queue before releasing the
-	// BoxUSBHostController wrapper (and, on the Go side, before deleting the
-	// cgo.Handle paired with the callback ref). This mirrors the watcher's
-	// teardown.
-	box_usbhost_drain_and_release_queue(&controller->queue);
-	if (controller->object != NULL) {
-		CFBridgingRelease(controller->object);
-		controller->object = NULL;
-	}
-	free(controller);
-}
-
-bool box_usbhost_controller_respond(box_usbhost_controller_t *controller, const IOUSBHostCIMessage *command, int status, char **error_out) {
-	BoxUSBHostController *box = box_controller(controller);
-	if (box == nil || command == NULL) {
-		box_set_error_string(error_out, @"IOUSBHostCIControllerStateMachine respond: invalid handle");
-		return false;
-	}
-	NSError *error = nil;
-	IOUSBHostCIControllerStateMachine *state_machine = box.controller.controllerStateMachine;
-	if (![state_machine inspectCommand:command error:&error]) {
-		box_set_error_from_nserror(error_out, @"IOUSBHostCIControllerStateMachine inspectCommand", error);
-		return false;
-	}
-	BOOL ok = [state_machine respondToCommand:command status:(IOUSBHostCIMessageStatus)status error:&error];
-	if (!ok) {
-		box_set_error_from_nserror(error_out, @"IOUSBHostCIControllerStateMachine respondToCommand", error);
-	}
-	return ok;
-}
-
-bool box_usbhost_controller_respond_frame(box_usbhost_controller_t *controller, const IOUSBHostCIMessage *command, int status, uint64_t frame, uint64_t timestamp, char **error_out) {
-	BoxUSBHostController *box = box_controller(controller);
-	NSError *error = nil;
-	IOUSBHostCIControllerStateMachine *state_machine = box.controller.controllerStateMachine;
-	if (![state_machine inspectCommand:command error:&error]) {
-		box_set_error_from_nserror(error_out, @"IOUSBHostCIControllerStateMachine inspectCommand", error);
-		return false;
-	}
-	BOOL ok = [state_machine respondToCommand:command status:(IOUSBHostCIMessageStatus)status frame:frame timestamp:timestamp error:&error];
-	if (!ok) {
-		box_set_error_from_nserror(error_out, @"IOUSBHostCIControllerStateMachine respondToCommand(frame)", error);
-	}
-	return ok;
-}
-
-bool box_usbhost_port_respond(box_usbhost_controller_t *controller, const IOUSBHostCIMessage *command, int status, bool powered, bool connected, uint32_t speed, char **error_out) {
-	BoxUSBHostController *box = box_controller(controller);
-	if (box == nil || command == NULL) {
-		box_set_error_string(error_out, @"IOUSBHostCIPortStateMachine respond: invalid handle");
-		return false;
-	}
-	NSError *error = nil;
-	IOUSBHostCIPortStateMachine *port = [box.controller getPortStateMachineForCommand:command error:&error];
-	if (port == nil || ![port inspectCommand:command error:&error]) {
-		box_set_error_from_nserror(error_out, @"IOUSBHostCIPortStateMachine inspectCommand", error);
-		return false;
-	}
-	port.powered = powered;
-	if (powered) {
-		port.connected = connected;
-		[port updateLinkState:connected ? IOUSBHostCILinkStateU0 : IOUSBHostCILinkStateRxDetect speed:box_ci_speed(speed) inhibitLinkStateChange:NO error:&error];
-	}
-	BOOL ok = [port respondToCommand:command status:(IOUSBHostCIMessageStatus)status error:&error];
-	if (!ok) {
-		box_set_error_from_nserror(error_out, @"IOUSBHostCIPortStateMachine respondToCommand", error);
-	}
-	return ok;
-}
-
-box_usbhost_device_sm_t *box_usbhost_device_sm_create(box_usbhost_controller_t *controller, const IOUSBHostCIMessage *command, char **error_out) {
-	BoxUSBHostController *box = box_controller(controller);
-	NSError *error = nil;
-	IOUSBHostCIDeviceStateMachine *device = [[IOUSBHostCIDeviceStateMachine alloc] initWithInterface:box.controller command:command error:&error];
-	if (device == nil) {
-		box_set_error_from_nserror(error_out, @"IOUSBHostCIDeviceStateMachine initWithInterface", error);
-		return NULL;
-	}
-	box_usbhost_device_sm_t *handle = calloc(1, sizeof(*handle));
-	handle->object = (void *)CFBridgingRetain(device);
-	return handle;
-}
-
-void box_usbhost_device_sm_destroy(box_usbhost_device_sm_t *device) {
-	if (device != NULL && device->object != NULL) {
-		CFBridgingRelease(device->object);
-	}
-	free(device);
-}
-
-bool box_usbhost_device_sm_respond(box_usbhost_device_sm_t *device, const IOUSBHostCIMessage *command, int status, char **error_out) {
-	IOUSBHostCIDeviceStateMachine *state_machine = box_device_sm(device);
-	NSError *error = nil;
-	if (![state_machine inspectCommand:command error:&error]) {
-		box_set_error_from_nserror(error_out, @"IOUSBHostCIDeviceStateMachine inspectCommand", error);
-		return false;
-	}
-	BOOL ok = [state_machine respondToCommand:command status:(IOUSBHostCIMessageStatus)status error:&error];
-	if (!ok) {
-		box_set_error_from_nserror(error_out, @"IOUSBHostCIDeviceStateMachine respondToCommand", error);
-	}
-	return ok;
-}
-
-bool box_usbhost_device_sm_respond_create(box_usbhost_device_sm_t *device, const IOUSBHostCIMessage *command, int status, uint8_t device_address, char **error_out) {
-	IOUSBHostCIDeviceStateMachine *state_machine = box_device_sm(device);
-	NSError *error = nil;
-	BOOL ok = [state_machine respondToCommand:command status:(IOUSBHostCIMessageStatus)status deviceAddress:device_address error:&error];
-	if (!ok) {
-		box_set_error_from_nserror(error_out, @"IOUSBHostCIDeviceStateMachine respondToCommand(create)", error);
-	}
-	return ok;
-}
-
-box_usbhost_endpoint_sm_t *box_usbhost_endpoint_sm_create(box_usbhost_controller_t *controller, const IOUSBHostCIMessage *command, char **error_out) {
-	BoxUSBHostController *box = box_controller(controller);
-	NSError *error = nil;
-	IOUSBHostCIEndpointStateMachine *endpoint = [[IOUSBHostCIEndpointStateMachine alloc] initWithInterface:box.controller command:command error:&error];
-	if (endpoint == nil) {
-		box_set_error_from_nserror(error_out, @"IOUSBHostCIEndpointStateMachine initWithInterface", error);
-		return NULL;
-	}
-	box_usbhost_endpoint_sm_t *handle = calloc(1, sizeof(*handle));
-	handle->object = (void *)CFBridgingRetain(endpoint);
-	return handle;
-}
-
-void box_usbhost_endpoint_sm_destroy(box_usbhost_endpoint_sm_t *endpoint) {
-	if (endpoint != NULL && endpoint->object != NULL) {
-		CFBridgingRelease(endpoint->object);
-	}
-	free(endpoint);
-}
-
-bool box_usbhost_endpoint_sm_respond(box_usbhost_endpoint_sm_t *endpoint, const IOUSBHostCIMessage *command, int status, char **error_out) {
-	IOUSBHostCIEndpointStateMachine *state_machine = box_endpoint_sm(endpoint);
-	NSError *error = nil;
-	if (![state_machine inspectCommand:command error:&error]) {
-		box_set_error_from_nserror(error_out, @"IOUSBHostCIEndpointStateMachine inspectCommand", error);
-		return false;
-	}
-	BOOL ok = [state_machine respondToCommand:command status:(IOUSBHostCIMessageStatus)status error:&error];
-	if (!ok) {
-		box_set_error_from_nserror(error_out, @"IOUSBHostCIEndpointStateMachine respondToCommand", error);
-	}
-	return ok;
-}
-
-bool box_usbhost_endpoint_sm_process_doorbell(box_usbhost_endpoint_sm_t *endpoint, uint32_t doorbell, char **error_out) {
-	IOUSBHostCIEndpointStateMachine *state_machine = box_endpoint_sm(endpoint);
-	NSError *error = nil;
-	BOOL ok = [state_machine processDoorbell:(IOUSBHostCIDoorbell)doorbell error:&error];
-	if (!ok) {
-		box_set_error_from_nserror(error_out, @"IOUSBHostCIEndpointStateMachine processDoorbell", error);
-	}
-	return ok;
-}
-
-const IOUSBHostCIMessage *box_usbhost_endpoint_sm_current_transfer(box_usbhost_endpoint_sm_t *endpoint) {
-	IOUSBHostCIEndpointStateMachine *state_machine = box_endpoint_sm(endpoint);
-	return state_machine.currentTransferMessage;
-}
-
-bool box_usbhost_endpoint_sm_complete(box_usbhost_endpoint_sm_t *endpoint, const IOUSBHostCIMessage *message, int status, size_t transfer_length, char **error_out) {
-	IOUSBHostCIEndpointStateMachine *state_machine = box_endpoint_sm(endpoint);
-	NSError *error = nil;
-	BOOL ok = [state_machine enqueueTransferCompletionForMessage:message status:(IOUSBHostCIMessageStatus)status transferLength:transfer_length error:&error];
-	if (!ok) {
-		box_set_error_from_nserror(error_out, @"IOUSBHostCIEndpointStateMachine enqueueTransferCompletion", error);
-	}
-	return ok;
-}
-
-uint8_t box_usbhost_ci_message_type(const IOUSBHostCIMessage *message) {
-	return message == NULL ? 0 : (uint8_t)IOUSBHostCIMessageTypeFromMessage(message);
-}
-
-uint8_t box_usbhost_ci_message_status(const IOUSBHostCIMessage *message) {
-	return message == NULL ? 0 : (uint8_t)IOUSBHostCIMessageStatusFromMessage(message);
-}
-
-bool box_usbhost_ci_message_valid(const IOUSBHostCIMessage *message) {
-	return message != NULL && (message->control & IOUSBHostCIMessageControlValid) != 0;
-}
-
-bool box_usbhost_ci_message_no_response(const IOUSBHostCIMessage *message) {
-	return message != NULL && (message->control & IOUSBHostCIMessageControlNoResponse) != 0;
-}
-
-uint8_t box_usbhost_ci_message_device_address(const IOUSBHostCIMessage *message) {
-	return message == NULL ? 0 : (uint8_t)((message->data0 & IOUSBHostCICommandMessageData0DeviceAddress) >> IOUSBHostCICommandMessageData0DeviceAddressPhase);
-}
-
-uint8_t box_usbhost_ci_message_endpoint_address(const IOUSBHostCIMessage *message) {
-	return message == NULL ? 0 : (uint8_t)((message->data0 & IOUSBHostCICommandMessageData0EndpointAddress) >> IOUSBHostCICommandMessageData0EndpointAddressPhase);
-}
-
-uint8_t box_usbhost_ci_command_root_port(const IOUSBHostCIMessage *message) {
-	return message == NULL ? 0 : (uint8_t)((message->data0 & IOUSBHostCICommandMessageData0RootPort) >> IOUSBHostCICommandMessageData0RootPortPhase);
-}
-
-uint64_t box_usbhost_ci_setup_data(const IOUSBHostCIMessage *message) {
-	return message == NULL ? 0 : message->data1;
-}
-
-uint32_t box_usbhost_ci_normal_length(const IOUSBHostCIMessage *message) {
-	return message == NULL ? 0 : (uint32_t)((message->data0 & IOUSBHostCINormalTransferData0Length) >> IOUSBHostCINormalTransferData0LengthPhase);
-}
-
-void *box_usbhost_ci_normal_buffer(const IOUSBHostCIMessage *message) {
-	return message == NULL ? NULL : (void *)(uintptr_t)message->data1;
-}
-
-uint32_t box_usbhost_ci_iso_length(const IOUSBHostCIMessage *message) {
-	return message == NULL ? 0 : (uint32_t)((message->data0 & IOUSBHostCIIsochronousTransferData0Length) >> IOUSBHostCIIsochronousTransferData0LengthPhase);
-}
-
-void *box_usbhost_ci_iso_buffer(const IOUSBHostCIMessage *message) {
-	return message == NULL ? NULL : (void *)(uintptr_t)message->data1;
-}
-
-uint8_t box_usbhost_ci_iso_asap(const IOUSBHostCIMessage *message) {
-	return message != NULL && (message->control & IOUSBHostCIIsochronousTransferControlASAP) != 0;
-}
-
-uint8_t box_usbhost_ci_iso_frame(const IOUSBHostCIMessage *message) {
-	return message == NULL ? 0 : (uint8_t)((message->control & IOUSBHostCIIsochronousTransferControlFrameNumber) >> IOUSBHostCIIsochronousTransferControlFrameNumberPhase);
-}
-
-bool box_usbhost_ci_endpoint_descriptor(const IOUSBHostCIMessage *message, uint8_t *transfer_type_out, uint8_t *interval_out) {
-	if (message == NULL) {
-		return false;
-	}
-	IOUSBHostCIMessageType type = IOUSBHostCIMessageTypeFromMessage(message);
-	if (type != IOUSBHostCIMessageTypeEndpointCreate && type != IOUSBHostCIMessageTypeEndpointUpdate) {
-		return false;
-	}
-	const IOUSBDescriptorHeader *header = (const IOUSBDescriptorHeader *)(uintptr_t)message->data1;
-	if (header == NULL) {
-		return false;
-	}
-	const IOUSBEndpointDescriptor *endpoint = NULL;
-	if (header->bDescriptorType == kIOUSBDescriptorTypeEndpoint) {
-		if (header->bLength >= sizeof(IOUSBEndpointDescriptor)) {
-			endpoint = (const IOUSBEndpointDescriptor *)header;
-		}
-	} else if (header->bDescriptorType == kIOUSBDescriptorTypeConfiguration && header->bLength >= sizeof(IOUSBConfigurationDescriptor)) {
-		const IOUSBDescriptorHeader *found = IOUSBGetNextDescriptorWithType(
-			(const IOUSBConfigurationDescriptor *)header,
-			NULL,
-			kIOUSBDescriptorTypeEndpoint);
-		if (found != NULL && found->bLength >= sizeof(IOUSBEndpointDescriptor)) {
-			endpoint = (const IOUSBEndpointDescriptor *)found;
-		}
-	}
-	if (endpoint == NULL) {
-		return false;
-	}
-	if (transfer_type_out != NULL) {
-		*transfer_type_out = IOUSBGetEndpointType(endpoint);
-	}
-	if (interval_out != NULL) {
-		*interval_out = endpoint->bInterval;
-	}
-	return true;
-}
-
-uint64_t box_usbhost_now(void) {
-	return mach_absolute_time();
-}
-
-#endif

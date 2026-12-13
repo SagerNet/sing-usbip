@@ -4,11 +4,12 @@ Cross-platform USB/IP implementation in Go
 
 Backends:
 
-| Platform | Server (export)                  | Client (import)                       |
-|----------|----------------------------------|---------------------------------------|
-| Linux    | `usbip-host` kernel driver       | `vhci_hcd` kernel driver              |
-| macOS    | IOUSBHost (disable SIP required) | IOUSBHostControllerInterface          |
-| Windows  | VBoxUSB drivers (bundled)        | usbip-win2 UDE vhci driver (bundled)  |
+| Platform | Server (export)                      | Client (import)                      |
+|----------|--------------------------------------|--------------------------------------|
+| Linux    | `usbip-host` kernel driver           | `vhci_hcd` kernel driver             |
+| macOS    | IOUSBHost (disable SIP required)     | IOUSBHostControllerInterface         |
+| Windows  | VBoxUSB drivers (bundled)            | usbip-win2 UDE vhci driver (bundled) |
+| iOS      | IOUSBHost (root, `with_ios_usbhost`) | -                                    |
 
 The Windows drivers are embedded in the binary by default. Builds with the
 `with_external_usbip_drivers` tag instead load them from the executable
@@ -21,8 +22,12 @@ Standard USB/IP has no change notifications, so importers must poll for
 device arrivals and removals. sing-usbip adds a control channel that pushes
 device state to the client instead. It runs on its own connections alongside
 the standard protocol, so the server keeps serving standard usbip clients
-unchanged; the sing-usbip client always imports through the extension and
-requires a sing-usbip server.
+unchanged; the sing-usbip client uses the extension when the server supports
+it and falls back to polling the device list otherwise.
+
+The iOS backend is built with the `with_ios_usbhost` tag. It loads the private
+IOUSBHost framework at runtime, requires a root process, and captures a device
+only while it is imported. Without the tag, iOS builds contain no host backend.
 
 ## CLI
 
@@ -41,5 +46,5 @@ sing-usbip list -c 192.168.1.10
 sing-usbip run -c 192.168.1.10 -d 0bda:8153
 ```
 
-Exported devices can also be attached by standard usbip clients; importing
-requires a sing-usbip server.
+Exported devices can also be attached by standard usbip clients, and devices
+can be imported from standard usbip servers.

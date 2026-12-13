@@ -1,5 +1,3 @@
-//go:build linux || (darwin && cgo) || windows
-
 package usbip
 
 import (
@@ -20,8 +18,11 @@ const (
 	OpReqImport  uint16 = 0x8003
 	OpRepImport  uint16 = 0x0003
 
-	OpStatusOK    uint32 = 0
-	OpStatusError uint32 = 1
+	OpStatusOK          uint32 = 0
+	OpStatusError       uint32 = 1
+	OpStatusDeviceBusy  uint32 = 2
+	OpStatusDeviceError uint32 = 3
+	OpStatusNoDevice    uint32 = 4
 
 	maxOpRepDevListEntries   = 4096
 	maxOpRepDevListBodyBytes = 8 << 20

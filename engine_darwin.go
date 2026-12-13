@@ -1,4 +1,4 @@
-//go:build darwin && !ios && cgo
+//go:build darwin && cgo && (!ios || with_ios_usbhost)
 
 package usbip
 

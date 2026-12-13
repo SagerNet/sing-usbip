@@ -1,5 +1,3 @@
-//go:build linux || (darwin && cgo) || windows
-
 package usbip
 
 import (
@@ -7,21 +5,18 @@ import (
 	"errors"
 	"fmt"
 	"sync"
-	"time"
 
+	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
-	M "github.com/sagernet/sing/common/metadata"
-	N "github.com/sagernet/sing/common/network"
 )
 
 type ClientService struct {
-	ctx        context.Context
-	cancel     context.CancelFunc
-	logger     logger.ContextLogger
-	dialer     N.Dialer
-	serverAddr M.Socksaddr
-	host       ImportHost
+	ctx    context.Context
+	cancel context.CancelFunc
+	logger logger.ContextLogger
+	remote *RemoteClient
+	host   ImportHost
 
 	assignment      *clientAssignment
 	workerAccess    sync.Mutex
@@ -29,9 +24,6 @@ type ClientService struct {
 	allWorkers      map[string]*clientRemoteWorker
 
 	workerGroup sync.WaitGroup
-
-	remoteAccess  sync.Mutex
-	remoteDevices map[string]ControlDeviceInfo
 }
 
 type clientRemoteWorker struct {
@@ -44,31 +36,30 @@ func NewClientService(ctx context.Context, options ClientOptions) (*ClientServic
 			return nil, E.New("devices[", i, "]: at least one of busid/vendor_id/product_id/serial is required")
 		}
 	}
-	if !options.ServerAddress.IsValid() {
-		return nil, E.New("missing server address")
-	}
-	if options.ServerAddress.Port == 0 {
-		options.ServerAddress.Port = DefaultPort
-	}
 	serviceLogger := options.Logger
 	if serviceLogger == nil {
 		serviceLogger = logger.NOP()
 	}
-	outboundDialer := options.Dialer
-	if outboundDialer == nil {
-		outboundDialer = N.SystemDialer
+	ctx, cancel := context.WithCancel(ctx)
+	remote, err := NewRemoteClient(ctx, RemoteClientOptions{
+		Logger:        serviceLogger,
+		Dialer:        options.Dialer,
+		ServerAddress: options.ServerAddress,
+	})
+	if err != nil {
+		cancel()
+		return nil, err
 	}
 	host, err := newPlatformImportHost(serviceLogger)
 	if err != nil {
+		cancel()
 		return nil, err
 	}
-	ctx, cancel := context.WithCancel(ctx)
 	return &ClientService{
 		ctx:        ctx,
 		cancel:     cancel,
 		logger:     serviceLogger,
-		dialer:     outboundDialer,
-		serverAddr: options.ServerAddress,
+		remote:     remote,
 		host:       host,
 		assignment: newClientAssignment(options.Devices),
 		allWorkers: make(map[string]*clientRemoteWorker),
@@ -81,10 +72,17 @@ func (c *ClientService) Start() error {
 		return err
 	}
 	c.initializeWorkers()
+	err = c.remote.Start()
+	if err != nil {
+		return err
+	}
 	c.workerGroup.Add(1)
 	go func() {
 		defer c.workerGroup.Done()
-		c.run()
+		defer c.stopAllWorkers()
+		c.remote.SubscribeDevices(c.ctx, func(devices []ControlDeviceInfo, _ error) {
+			c.applyRemoteDeviceState(devices)
+		})
 	}()
 	return nil
 }
@@ -94,6 +92,7 @@ func (c *ClientService) Close() error {
 		c.cancel()
 	}
 	c.workerGroup.Wait()
+	_ = c.remote.Close()
 	_ = c.host.Close()
 	return nil
 }
@@ -156,69 +155,34 @@ func (c *ClientService) shouldRetryBusID(ctx context.Context, busid string) bool
 }
 
 func (c *ClientService) attemptAttach(ctx context.Context, busid string, expected DeviceMatch) (AttachedSession, error) {
-	conn, err := c.dialer.DialContext(ctx, N.NetworkTCP, c.serverAddr)
+	conn, info, err := c.remote.Import(ctx, busid)
 	if err != nil {
-		return nil, E.Cause(errDialFailed, c.serverAddr.String(), ": ", err)
+		return nil, err
 	}
-	releaseConn := true
-	defer func() {
-		if releaseConn {
-			_ = conn.Close()
-		}
-	}()
-	stopCloseOnCancel := closeConnOnContextDone(ctx, conn)
-	defer stopCloseOnCancel()
-
-	_ = conn.SetWriteDeadline(time.Now().Add(opExchangeWriteTimeout))
-	err = WriteOpReqImport(conn, busid)
-	_ = conn.SetWriteDeadline(time.Time{})
-	if err != nil {
-		return nil, E.Cause(err, "write OP_REQ_IMPORT")
-	}
-	_ = conn.SetReadDeadline(time.Now().Add(opExchangeReadTimeout))
-	header, err := ReadOpHeader(conn)
-	if err != nil {
-		return nil, E.Cause(err, "read OP_REP_IMPORT header")
-	}
-	if header.Version != ProtocolVersion {
-		return nil, E.New("unexpected reply version ", fmt.Sprintf("0x%04x", header.Version))
-	}
-	if header.Code != OpRepImport {
-		return nil, E.New("unexpected reply code ", fmt.Sprintf("0x%04x", header.Code))
-	}
-	if header.Status != OpStatusOK {
-		return nil, E.Extend(errImportRejected, "status=", header.Status)
-	}
-	info, err := ReadOpRepImportBody(conn)
-	if err != nil {
-		return nil, E.Cause(err, "read OP_REP_IMPORT body")
-	}
-	_ = conn.SetReadDeadline(time.Time{})
 	err = c.verifyImportedDevice(busid, info, expected)
 	if err != nil {
+		_ = conn.Close()
 		return nil, err
 	}
 	session, err := c.host.Attach(ctx, info, conn)
 	if err != nil {
+		_ = conn.Close()
 		return nil, err
 	}
-	releaseConn = false
 	return session, nil
 }
 
 func (c *ClientService) verifyImportedDevice(busid string, info DeviceInfoTruncated, expected DeviceMatch) error {
-	replyBusID := info.BusIDString()
-	if replyBusID != busid {
-		return E.New("server attached ", replyBusID, " instead of ", busid)
-	}
 	key := DeviceKey{
 		BusID:     busid,
 		VendorID:  info.IDVendor,
 		ProductID: info.IDProduct,
 	}
-	snapshotKey, found := c.remoteDeviceKey(busid)
-	if found && snapshotKey.VendorID == key.VendorID && snapshotKey.ProductID == key.ProductID {
-		key.Serial = snapshotKey.Serial
+	device := common.Find(c.remote.Devices(), func(device ControlDeviceInfo) bool {
+		return device.BusID == busid
+	})
+	if device.BusID == busid && device.VendorID == key.VendorID && device.ProductID == key.ProductID {
+		key.Serial = device.Serial
 	}
 	adjusted := expected
 	if adjusted.Serial != "" && key.Serial == "" {
@@ -230,19 +194,4 @@ func (c *ClientService) verifyImportedDevice(busid string, info DeviceInfoTrunca
 			" serial=", key.Serial, " does not match ", describeMatch(expected))
 	}
 	return nil
-}
-
-func (c *ClientService) remoteDeviceKey(busid string) (DeviceKey, bool) {
-	c.remoteAccess.Lock()
-	defer c.remoteAccess.Unlock()
-	device, found := c.remoteDevices[busid]
-	if !found {
-		return DeviceKey{}, false
-	}
-	return DeviceKey{
-		BusID:     device.BusID,
-		VendorID:  device.VendorID,
-		ProductID: device.ProductID,
-		Serial:    device.Serial,
-	}, true
 }
