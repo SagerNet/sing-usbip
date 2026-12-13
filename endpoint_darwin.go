@@ -219,6 +219,11 @@ func (e *darwinEndpoint) abortPending(pending *pendingTransfer, retiredByCommand
 	if pending.noResponse {
 		return
 	}
+	if errors.Is(err, ErrCanceled) && pending.transfer.message.messageType() == ciMsgStatusTransfer {
+		// EndpointStopped leaves the current descriptor in place. A resumed
+		// no-data control request still needs its original setup packet.
+		e.setupSet = true
+	}
 	completeErr := e.stateMachine.complete(pending.transfer, ciStatusEndpointStopped, 0)
 	if completeErr != nil {
 		e.logger.Debug("complete stopped transfer: ", completeErr)

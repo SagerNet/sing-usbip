@@ -277,13 +277,13 @@ func darwinIOReturnToUSBIPStatus(status int32) int32 {
 	switch status {
 	case int32(C.kIOUSBPipeStalled), int32(C.kUSBHostReturnPipeStalled):
 		return usbipStatusEPIPE
-	case int32(C.kIOReturnAborted), int32(C.kIOReturnNotResponding):
+	case int32(C.kIOReturnAborted):
 		return usbipStatusECONNRESET
 	case int32(C.kIOReturnNoDevice), int32(C.kIOReturnOffline):
 		return usbipStatusENODEV
 	case int32(C.kIOReturnNotPermitted):
 		return usbipStatusEPERM
-	case int32(C.kIOReturnTimeout):
+	case int32(C.kIOReturnTimeout), int32(C.kIOReturnNotResponding):
 		return usbipStatusETIMEDOUT
 	case int32(C.kIOReturnNoResources), int32(C.kIOReturnNoMemory):
 		return usbipStatusENOMEM

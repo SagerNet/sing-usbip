@@ -31,6 +31,7 @@ const (
 // USB/IP uses Linux errno values on every platform.
 const (
 	usbipStatusEPERM      = -1
+	usbipStatusENOENT     = -2
 	usbipStatusEIO        = -5
 	usbipStatusENOMEM     = -12
 	usbipStatusENODEV     = -19

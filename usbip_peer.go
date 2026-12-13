@@ -151,9 +151,9 @@ func (p *UsbIpPeer) cancel(submitSeqnum uint32) error {
 	})
 	p.writeAccess.Unlock()
 	if err != nil {
-		p.pendingAccess.Lock()
-		delete(p.unlinkBindings, unlinkSeqnum)
-		p.pendingAccess.Unlock()
+		// A failed write does not confirm cancellation. End the connection
+		// so the reader can deliver any completion or drain the transaction.
+		p.closeCtx()
 	}
 	return err
 }

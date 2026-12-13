@@ -233,10 +233,16 @@ func (s *userspaceURBSession) runEndpoint(request *userspaceSubmit) {
 		s.access.Unlock()
 		var err error
 		if !draining {
-			if unlink != nil {
+			// usbfs discards an active URB with usb_kill_urb (-ENOENT).
+			if unlink != nil && (skip || response.Status == usbipStatusECONNRESET || response.Status == usbipStatusENOENT) {
 				err = s.writeUnlink(*unlink, usbipStatusECONNRESET)
 			} else {
+				// A completed transfer won the race with AbortEndpoint. Keep
+				// its result and acknowledge the redundant unlink afterwards.
 				err = WriteSubmitResponse(s.conn, response)
+				if err == nil && unlink != nil {
+					err = s.writeUnlink(*unlink, 0)
+				}
 			}
 		}
 		s.writeAccess.Unlock()

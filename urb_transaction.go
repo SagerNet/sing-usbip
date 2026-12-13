@@ -42,11 +42,7 @@ func (t *UrbTransaction) Cancel() error {
 	}
 	t.canceling = true
 	t.access.Unlock()
-	err := t.peer.cancel(t.seqnum)
-	if err != nil {
-		t.finalize(SubmitResponse{}, ErrCanceled)
-	}
-	return err
+	return t.peer.cancel(t.seqnum)
 }
 
 func (t *UrbTransaction) finalize(response SubmitResponse, err error) {
