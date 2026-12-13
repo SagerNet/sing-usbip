@@ -78,17 +78,7 @@ func OpenLocalDevice(id string, capture bool) (LocalDevice, error) {
 		monitor:  monitor,
 	}
 
-	// VBoxUSB only serves a device that has been captured away from its
-	// function driver; mirror windowsExportHost.captureDevice / addFilter.
-	if info.Captured {
-		filterID, filterErr := monitor.AddFilter(captureFilter(info))
-		if filterErr != nil {
-			local.cleanup()
-			return nil, E.Cause(filterErr, "add VBoxUSBMon filter")
-		}
-		local.filterID = filterID
-		local.hasFilter = true
-	} else {
+	if !info.Captured {
 		if !capture {
 			local.cleanup()
 			return nil, E.New("windows local device ", info.BusID, " requires capture; pass capture=true")
@@ -115,6 +105,10 @@ func OpenLocalDevice(id string, capture bool) (LocalDevice, error) {
 		local.cleanup()
 		return nil, E.Cause(err, "locate VBoxUSB interface")
 	}
+	if local.hasFilter {
+		_ = monitor.RemoveFilter(local.filterID)
+		local.hasFilter = false
+	}
 	device, err := vboxusb.OpenDevice(path)
 	if err != nil {
 		local.cleanup()
@@ -139,7 +133,7 @@ func OpenLocalDevice(id string, capture bool) (LocalDevice, error) {
 		local.cleanup()
 		return nil, E.New("device ", info.BusID, " is already claimed by another handle")
 	}
-	local.engine = newVBoxUSBEngine(device)
+	local.engine = newVBoxUSBEngine(device, info)
 	return local, nil
 }
 
@@ -202,7 +196,7 @@ func (d *windowsLocalDevice) cleanup() {
 	var restart *vboxusb.DeviceRestart
 	if d.ownCapture {
 		info, err := d.currentInfo()
-		if err == nil {
+		if err == nil && info.Captured {
 			restart, _ = vboxusb.BeginDeviceRestart(info.InstanceID, info.Address)
 		}
 	}

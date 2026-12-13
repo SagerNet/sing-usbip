@@ -40,13 +40,14 @@ var devpkeyDeviceParent = windows.DEVPROPKEY{
 }
 
 const (
+	ioctlUSBGetDescriptorFromNodeConnection  uint32 = 0x0022_0410
 	ioctlUSBGetNodeConnectionInformationEx   uint32 = 0x0022_0448
 	ioctlUSBGetNodeConnectionInformationExV2 uint32 = 0x0022_048C
 
 	// Offset of the Speed byte inside USB_NODE_CONNECTION_INFORMATION_EX:
 	// ConnectionIndex(4) + USB_DEVICE_DESCRIPTOR(18) + CurrentConfigurationValue(1).
 	nodeConnInfoExSpeedOffset = 23
-	// Fixed part is 36 bytes; the IOCTL also appends one USB_PIPE_INFO per open
+	// Fixed part is 35 bytes; the IOCTL also appends one USB_PIPE_INFO per open
 	// pipe and fails if the buffer is too small, so allow for a fully configured
 	// device's pipe list.
 	nodeConnInfoExBufferSize = 2048
@@ -82,12 +83,14 @@ type hubSpeedProbe struct {
 // The hub reports the real USB_DEVICE_DESCRIPTOR regardless of which
 // function driver owns the device, so these survive VBoxUSB capture.
 type hubDeviceDescriptor struct {
-	vendorID       uint16
-	productID      uint16
-	bcdDevice      uint16
-	deviceClass    uint8
-	deviceSubClass uint8
-	deviceProtocol uint8
+	serial            string
+	bulkOutPacketSize [16]uint16
+	vendorID          uint16
+	productID         uint16
+	bcdDevice         uint16
+	deviceClass       uint8
+	deviceSubClass    uint8
+	deviceProtocol    uint8
 }
 
 func newHubSpeedProbe() *hubSpeedProbe {
@@ -179,6 +182,25 @@ func queryNodeConnection(hub windows.Handle, port uint32) (*hubDeviceDescriptor,
 		productID:      binary.LittleEndian.Uint16(buffer[14:16]),
 		bcdDevice:      binary.LittleEndian.Uint16(buffer[16:18]),
 	}
+	if index := buffer[20]; index != 0 {
+		languages := queryStringDescriptor(hub, port, 0, 0)
+		if len(languages) > 0 {
+			descriptor.serial = windows.UTF16ToString(queryStringDescriptor(hub, port, index, languages[0]))
+		}
+	}
+	// usbioctl.h packs the 35-byte node header followed by USB_PIPE_INFO
+	// records (seven descriptor bytes and a four-byte scheduling offset).
+	if returned >= 35 {
+		count := binary.LittleEndian.Uint32(buffer[27:31])
+		pipes := buffer[35:returned]
+		for ; count > 0 && len(pipes) >= 11; count-- {
+			address := pipes[2]
+			if address&0x80 == 0 && pipes[3]&3 == 2 {
+				descriptor.bulkOutPacketSize[address&15] = binary.LittleEndian.Uint16(pipes[4:6]) & 0x7ff
+			}
+			pipes = pipes[11:]
+		}
+	}
 	var speed DeviceSpeed
 	switch buffer[nodeConnInfoExSpeedOffset] {
 	case usbDeviceSpeedLow:
@@ -231,4 +253,24 @@ func queryNodeConnectionV2(hub windows.Handle, port uint32) (bool, bool) {
 	}
 	flags := binary.LittleEndian.Uint32(buffer[nodeConnInfoExV2FlagsOff:])
 	return flags&nodeConnInfoExV2FlagSuperSpeed != 0, flags&nodeConnInfoExV2FlagSuperSpeedPlus != 0
+}
+
+func queryStringDescriptor(hub windows.Handle, port uint32, index byte, language uint16) []uint16 {
+	// USB_DESCRIPTOR_REQUEST followed by a USB string descriptor.
+	var request [12 + 255]byte
+	binary.LittleEndian.PutUint32(request[:4], port)
+	request[4], request[5], request[6], request[7] = 0x80, 6, index, 3
+	binary.LittleEndian.PutUint16(request[8:10], language)
+	binary.LittleEndian.PutUint16(request[10:12], 255)
+	var returned uint32
+	err := windows.DeviceIoControl(hub, ioctlUSBGetDescriptorFromNodeConnection, &request[0], uint32(len(request)), &request[0], uint32(len(request)), &returned, nil)
+	length := int(request[12])
+	if err != nil || returned < uint32(12+length) || length < 4 || length%2 != 0 || request[13] != 3 {
+		return nil
+	}
+	value := make([]uint16, (length-2)/2)
+	for i := range value {
+		value[i] = binary.LittleEndian.Uint16(request[14+i*2:])
+	}
+	return value
 }

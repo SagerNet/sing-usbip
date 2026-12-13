@@ -154,6 +154,34 @@ type IsoPacket struct {
 const urbStructSize = 104
 
 func (d *Device) SendURB(urb *URB) error {
+	op, err := d.beginURB(urb)
+	if err != nil {
+		return err
+	}
+	return d.finishURB(op, urb)
+}
+
+// Submit in packet order before waiting for any completion. VBoxUSB queues
+// isochronous transfers in the order it receives the IOCTLs.
+func (d *Device) SendURBs(urbs []*URB) []error {
+	ops := make([]*overlappedOp, len(urbs))
+	errs := make([]error, len(urbs))
+	for i, urb := range urbs {
+		ops[i], errs[i] = d.beginURB(urb)
+		if errs[i] != nil {
+			break
+		}
+	}
+	for i, op := range ops {
+		if op == nil {
+			break
+		}
+		errs[i] = d.finishURB(op, urbs[i])
+	}
+	return errs
+}
+
+func (d *Device) beginURB(urb *URB) (*overlappedOp, error) {
 	var raw [urbStructSize]byte
 	binary.LittleEndian.PutUint32(raw[0:4], uint32(urb.Type))
 	binary.LittleEndian.PutUint32(raw[4:8], urb.Endpoint)
@@ -173,7 +201,12 @@ func (d *Device) SendURB(urb *URB) error {
 		binary.LittleEndian.PutUint16(raw[base+2:base+4], iso.Offset)
 		binary.LittleEndian.PutUint32(raw[base+4:base+8], uint32(iso.Status))
 	}
-	_, err := d.ioctl(IOCTLSendURB, raw[:], raw[:])
+	return beginIoctl(d.handle, IOCTLSendURB, raw[:], urbStructSize)
+}
+
+func (d *Device) finishURB(op *overlappedOp, urb *URB) error {
+	_, err := op.wait(d.handle)
+	raw := op.out
 	runtime.KeepAlive(urb.Buffer)
 	if err != nil {
 		return E.Cause(err, "vboxusb: SEND_URB")
@@ -248,12 +281,24 @@ func newOverlappedOp(inLen, outLen int) *overlappedOp {
 // the overlapped-I/O contract: the first completion would release every
 // waiter with the first operation's results.
 func overlappedIoctl(handle windows.Handle, code uint32, in []byte, out []byte) (uint32, error) {
-	event, err := windows.CreateEvent(nil, 1, 0, nil)
+	op, err := beginIoctl(handle, code, in, len(out))
 	if err != nil {
 		return 0, err
 	}
-	defer windows.CloseHandle(event)
-	op := newOverlappedOp(len(in), len(out))
+	returned, err := op.wait(handle)
+	if err == nil {
+		copy(out, op.out)
+	}
+	return returned, err
+}
+
+func beginIoctl(handle windows.Handle, code uint32, in []byte, outLen int) (*overlappedOp, error) {
+	event, err := windows.CreateEvent(nil, 1, 0, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	op := newOverlappedOp(len(in), outLen)
 	op.overlapped.HEvent = event
 	copy(op.in, in)
 	var inPtr *byte
@@ -267,13 +312,16 @@ func overlappedIoctl(handle windows.Handle, code uint32, in []byte, out []byte) 
 	var returned uint32
 	err = windows.DeviceIoControl(handle, code, inPtr, uint32(len(op.in)), outPtr, uint32(len(op.out)), &returned, &op.overlapped)
 	if err != nil && !errors.Is(err, windows.ERROR_IO_PENDING) {
-		return 0, err
+		_ = windows.CloseHandle(event)
+		return nil, err
 	}
-	err = windows.GetOverlappedResult(handle, &op.overlapped, &returned, true)
+	return op, nil
+}
+
+func (op *overlappedOp) wait(handle windows.Handle) (uint32, error) {
+	defer windows.CloseHandle(op.overlapped.HEvent)
+	var returned uint32
+	err := windows.GetOverlappedResult(handle, &op.overlapped, &returned, true)
 	runtime.KeepAlive(op)
-	if err != nil {
-		return 0, err
-	}
-	copy(out, op.out)
-	return returned, nil
+	return returned, err
 }

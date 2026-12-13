@@ -4,7 +4,6 @@ package usbip
 
 import (
 	"context"
-	"fmt"
 	"net"
 	"sync"
 	"time"
@@ -106,13 +105,10 @@ func (h *windowsExportHost) Close() error {
 	h.exports = make(map[string]*windowsExport)
 	h.access.Unlock()
 	for busid, export := range exports {
-		device := export.takeDevice()
-		if device != nil {
-			_ = device.Close()
-		}
+
 		instanceID, captured := export.lastState()
 		var restart *vboxusb.DeviceRestart
-		if captured {
+		if captured && !export.info.Captured {
 			var err error
 			restart, err = vboxusb.BeginDeviceRestart(instanceID, export.info.Address)
 			if err != nil {
@@ -233,10 +229,12 @@ func (h *windowsExportHost) Reconcile(isReserved func(busid string) bool) (Expor
 			BusID:     d.BusID,
 			VendorID:  d.VendorID,
 			ProductID: d.ProductID,
+			Serial:    d.Serial,
 		}
 		if export, ok := current[d.BusID]; ok && d.Captured && d.IdentityIsStub() {
 			key.VendorID = export.info.VendorID
 			key.ProductID = export.info.ProductID
+			key.Serial = export.info.Serial
 		}
 		keys = append(keys, key)
 	}
@@ -253,77 +251,65 @@ func (h *windowsExportHost) Reconcile(isReserved func(busid string) bool) (Expor
 	}
 
 	now := time.Now()
-	var released []string
-	var graceRecheck time.Duration
-	for busid, info := range desired {
-		if export, found := current[busid]; found {
-			if !info.IdentityIsStub() && (info.VendorID != export.info.VendorID || info.ProductID != export.info.ProductID) {
-				h.logger.Warn("device at ", busid, " changed identity; re-exporting")
-				h.releaseDevice(monitor, busid, export, info, true)
-				delete(current, busid)
-				released = append(released, busid)
-			} else {
-				export.markSeen(now, info.InstanceID, info.Captured)
-				continue
-			}
+	var released, revoked []string
+	var recheck time.Duration
+	retry := func(after time.Duration) {
+		if recheck == 0 || after < recheck {
+			recheck = after
 		}
-		export := newWindowsExport(info, h.logger)
-		export.markSeen(now, info.InstanceID, info.Captured)
-		if info.Captured {
-			// The VBoxUSB device binding outlives the process that
-			// created it, while the VBoxUSBMon filter does not.
-			h.addFilter(monitor, busid, info)
-			h.logger.Info("adopted already-captured ", busid, " (vid=", fmt.Sprintf("0x%04x", info.VendorID), " pid=", fmt.Sprintf("0x%04x", info.ProductID), ")")
-		} else {
-			h.captureDevice(monitor, busid, info)
-			h.logger.Info("matched ", busid, " (vid=", fmt.Sprintf("0x%04x", info.VendorID), " pid=", fmt.Sprintf("0x%04x", info.ProductID), ") — capturing")
-		}
-		current[busid] = export
 	}
 	for busid, export := range current {
-		if _, ok := desired[busid]; ok {
+		info, wanted := desired[busid]
+		_, wasCaptured := export.lastState()
+		if wanted && export.sameDevice(info) && info.Captured {
+			export.markSeen(now, info.InstanceID, true)
+			h.removeFilter(monitor, busid)
+			delete(desired, busid)
 			continue
 		}
 		if isReserved(busid) {
+			revoked = append(revoked, busid)
+			delete(desired, busid)
 			continue
 		}
 		info, isPresent := present[busid]
-		if !isPresent {
+		if !wasCaptured && (!isPresent || wanted && export.sameDevice(info)) {
+			// The original devnode disappears during a VBoxUSBMon restart.
 			remaining := windowsExportAbsenceGrace - now.Sub(export.seenAt())
 			if remaining > 0 {
-				if graceRecheck == 0 || remaining < graceRecheck {
-					graceRecheck = remaining
-				}
+				retry(remaining)
+				delete(desired, busid)
 				continue
 			}
 		}
 		h.releaseDevice(monitor, busid, export, info, isPresent)
 		delete(current, busid)
 		released = append(released, busid)
-		h.logger.Info("released ", busid, " (no longer matches)")
 	}
-
+	for busid, info := range desired {
+		if !info.Captured {
+			if err := h.captureDevice(monitor, busid, info); err != nil {
+				h.logger.Warn("capture ", busid, ": ", err)
+				retry(windowsEnumerateRetryInterval)
+				continue
+			}
+			retry(windowsExportAbsenceGrace)
+		}
+		export := newWindowsExport(info, h.logger)
+		export.markSeen(now, info.InstanceID, info.Captured)
+		current[busid] = export
+	}
 	h.access.Lock()
 	h.exports = current
 	h.access.Unlock()
 
-	if graceRecheck > 0 {
-		h.scheduleRecheck(graceRecheck)
+	if recheck > 0 {
+		h.scheduleRecheck(recheck)
 	}
-	return ExportInventory{Exports: h.snapshotSelf(), Released: released}, nil
+	return ExportInventory{Exports: h.snapshotSelf(), Released: released, Revoked: revoked}, nil
 }
 
-func (h *windowsExportHost) FinishImport(busid string) (bool, error) {
-	h.access.Lock()
-	export, ok := h.exports[busid]
-	h.access.Unlock()
-	if !ok {
-		return false, nil
-	}
-	device := export.takeDevice()
-	if device != nil {
-		_ = device.Close()
-	}
+func (h *windowsExportHost) FinishImport(string) (bool, error) {
 	return false, nil
 }
 
@@ -341,38 +327,24 @@ func (h *windowsExportHost) snapshotSelf() map[string]Export {
 // while the device enumerates, so without a forced re-enumeration an
 // already-plugged device keeps its function driver until physically
 // replugged.
-func (h *windowsExportHost) captureDevice(monitor *vboxusb.Monitor, busid string, info vboxusb.USBDeviceInfo) {
-	if monitor == nil {
-		return
-	}
+func (h *windowsExportHost) captureDevice(monitor *vboxusb.Monitor, busid string, info vboxusb.USBDeviceInfo) error {
 	restart, err := vboxusb.BeginDeviceRestart(info.InstanceID, info.Address)
 	if err != nil {
-		h.logger.Warn("restart ", busid, " for capture: ", err)
+		return err
 	}
-	h.addFilter(monitor, busid, info)
-	if restart != nil {
-		restart.Finish()
-	}
-}
-
-func (h *windowsExportHost) addFilter(monitor *vboxusb.Monitor, busid string, info vboxusb.USBDeviceInfo) {
-	if monitor == nil {
-		return
-	}
+	defer restart.Finish()
 	filterID, err := monitor.AddFilter(captureFilter(info))
 	if err != nil {
-		h.logger.Warn("ADD_FILTER for ", busid, ": ", err)
-		return
+		return err
 	}
 	h.access.Lock()
 	h.filters[busid] = filterID
 	h.access.Unlock()
+	return nil
 }
 
-// A VBoxUSBMon VID/PID-only filter captures every identical device
-// enumerating anywhere while it lives, and keeps capturing the matched
-// device at new busids after a port change, so the filter is pinned to
-// one device on one hub port.
+// The port filter cannot distinguish hubs. Remove it as soon as the
+// requested device has reappeared on the VBoxUSB driver.
 func captureFilter(info vboxusb.USBDeviceInfo) vboxusb.Filter {
 	vendor := info.VendorID
 	product := info.ProductID
@@ -398,12 +370,9 @@ func captureFilter(info vboxusb.USBDeviceInfo) vboxusb.Filter {
 // Without a restart to re-bind the original function driver, a released
 // device stays dead to Windows until physically replugged.
 func (h *windowsExportHost) releaseDevice(monitor *vboxusb.Monitor, busid string, export *windowsExport, info vboxusb.USBDeviceInfo, isPresent bool) {
-	device := export.takeDevice()
-	if device != nil {
-		_ = device.Close()
-	}
+
 	var restart *vboxusb.DeviceRestart
-	if isPresent && info.Captured {
+	if isPresent && info.Captured && !export.info.Captured && export.sameDevice(info) {
 		var err error
 		restart, err = vboxusb.BeginDeviceRestart(info.InstanceID, info.Address)
 		if err != nil {
@@ -438,25 +407,19 @@ type windowsExport struct {
 	entry  DeviceEntry
 	logger logger.ContextLogger
 
-	stateAccess       sync.Mutex
-	device            *vboxusb.Device
+	stateAccess sync.Mutex
+
 	lastSeen          time.Time
 	currentInstanceID string
 	seenCaptured      bool
 }
 
-func (e *windowsExport) setDevice(device *vboxusb.Device) {
-	e.stateAccess.Lock()
-	e.device = device
-	e.stateAccess.Unlock()
-}
-
-func (e *windowsExport) takeDevice() *vboxusb.Device {
-	e.stateAccess.Lock()
-	device := e.device
-	e.device = nil
-	e.stateAccess.Unlock()
-	return device
+func (e *windowsExport) sameDevice(info vboxusb.USBDeviceInfo) bool {
+	if info.IdentityIsStub() {
+		return true
+	}
+	return info.VendorID == e.info.VendorID && info.ProductID == e.info.ProductID &&
+		(info.Serial == "" || e.info.Serial == "" || info.Serial == e.info.Serial)
 }
 
 // The instance ID must be re-tracked every pass because capture rewrites it to the VBox stub ID.
@@ -500,6 +463,7 @@ func windowsDeviceEntry(info vboxusb.USBDeviceInfo) DeviceEntry {
 		},
 	}
 	entry.Product = info.Product
+	entry.Serial = info.Serial
 	encodePathField(&entry.Info.Path, "/sys/bus/usb/devices/"+info.BusID)
 	copy(entry.Info.BusID[:], info.BusID)
 	return entry
@@ -532,7 +496,9 @@ func (e *windowsExport) BusID() string {
 
 func (e *windowsExport) Snapshot(busy bool) ExportSnapshot {
 	state := DeviceStateIdle
-	if busy {
+	if _, captured := e.lastState(); !captured {
+		state = DeviceStateUnavailable
+	} else if busy {
 		state = DeviceStateAttached
 	}
 	return ExportSnapshot{
@@ -574,6 +540,5 @@ func (e *windowsExport) NewServerDataSession(ctx context.Context, conn net.Conn)
 		_ = device.Close()
 		return nil, E.New("windows usbip: device ", e.info.BusID, " is already claimed by another handle")
 	}
-	e.setDevice(device)
-	return newUserspaceURBSession(ctx, e.logger, conn, newVBoxUSBEngine(device)), nil
+	return newUserspaceURBSession(ctx, e.logger, conn, newVBoxUSBEngine(device, e.info)), nil
 }

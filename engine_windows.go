@@ -10,11 +10,14 @@ import (
 )
 
 type vboxusbEngine struct {
-	device *vboxusb.Device
+	device     *vboxusb.Device
+	busID      string
+	pipeAccess sync.Mutex
+	packetSize [16]uint16
 }
 
-func newVBoxUSBEngine(device *vboxusb.Device) *vboxusbEngine {
-	return &vboxusbEngine{device: device}
+func newVBoxUSBEngine(device *vboxusb.Device, info vboxusb.USBDeviceInfo) *vboxusbEngine {
+	return &vboxusbEngine{device: device, busID: info.BusID, packetSize: info.BulkOutPacketSize}
 }
 
 func (e *vboxusbEngine) Submit(req URBRequest) URBResponse {
@@ -56,10 +59,20 @@ func (e *vboxusbEngine) trapStandardControl(command SubmitCommand) (URBResponse,
 
 	switch {
 	case bmRequestType == 0x00 && bRequest == 0x09:
+		e.pipeAccess.Lock()
 		err := e.device.SetConfig(byte(wValue))
+		if err == nil {
+			clear(e.packetSize[:])
+		}
+		e.pipeAccess.Unlock()
 		return controlAckResponse(err), true
 	case bmRequestType == 0x01 && bRequest == 0x0b:
+		e.pipeAccess.Lock()
 		err := e.device.SelectInterface(byte(wIndex), byte(wValue))
+		if err == nil {
+			clear(e.packetSize[:])
+		}
+		e.pipeAccess.Unlock()
 		return controlAckResponse(err), true
 	case bmRequestType == 0x02 && bRequest == 0x01 && wValue == 0x00:
 		err := e.device.ClearEndpoint(byte(wIndex))
@@ -112,6 +125,21 @@ func (e *vboxusbEngine) controlSubmit(req URBRequest) URBResponse {
 	return resp
 }
 
+func (e *vboxusbEngine) bulkPacketSize(endpoint uint8) uint16 {
+	e.pipeAccess.Lock()
+	defer e.pipeAccess.Unlock()
+	if e.packetSize[endpoint&15] == 0 {
+		devices, _ := vboxusb.EnumerateUSBDevices()
+		for _, info := range devices {
+			if info.BusID == e.busID {
+				e.packetSize = info.BulkOutPacketSize
+				break
+			}
+		}
+	}
+	return e.packetSize[endpoint&15]
+}
+
 func (e *vboxusbEngine) bulkSubmit(req URBRequest, transferType vboxusb.TransferType) URBResponse {
 	command := req.Command
 	urb := &vboxusb.URB{
@@ -128,50 +156,22 @@ func (e *vboxusbEngine) bulkSubmit(req URBRequest, transferType vboxusb.Transfer
 		return URBResponse{Error: err}
 	}
 	resp := URBResponse{Status: status, ActualLength: int32(urb.Length)}
-	if command.Header.Direction == USBIPDirIn && urb.Length > 0 {
-		end := int(urb.Length)
-		if end > len(req.Buffer) {
-			end = len(req.Buffer)
+	if status == 0 && transferType == vboxusb.TransferTypeBulk && command.Header.Direction == USBIPDirOut &&
+		command.TransferFlags&usbipTransferFlagZeroPacket != 0 && urb.Length > 0 && urb.Length == uint64(len(req.Buffer)) {
+		size := e.bulkPacketSize(req.Endpoint)
+		if size == 0 {
+			return URBResponse{Status: usbipStatusEIO}
 		}
-		resp.Buffer = req.Buffer[:end]
-	}
-	return resp
-}
-
-func (e *vboxusbEngine) isoSubmit(req URBRequest) URBResponse {
-	command := req.Command
-	if len(command.IsoPackets) > vboxusb.MaxIsoPacketsPerURB {
-		return e.isoSubmitSplit(req)
-	}
-	pkts := make([]vboxusb.IsoPacket, len(command.IsoPackets))
-	for i, p := range command.IsoPackets {
-		pkts[i] = vboxusb.IsoPacket{
-			Length: uint16(p.Length),
-			Offset: uint16(p.Offset),
+		if urb.Length%uint64(size) == 0 {
+			urb.Buffer = nil
+			urb.Length = 0
+			err = e.device.SendURB(urb)
+			resp.Status, ok = classifyURBError(err)
+			if !ok {
+				return URBResponse{Error: err}
+			}
 		}
 	}
-	urb := &vboxusb.URB{
-		Type:       vboxusb.TransferTypeIso,
-		Endpoint:   uint32(req.Endpoint & 0x0f),
-		Direction:  directionFromCommand(command.Header.Direction),
-		Flags:      flagsFromCommand(command.TransferFlags, command.Header.Direction),
-		Length:     uint64(len(req.Buffer)),
-		Buffer:     req.Buffer,
-		IsoPackets: pkts,
-	}
-	err := e.device.SendURB(urb)
-	status, ok := classifyURBError(err)
-	if !ok {
-		return URBResponse{Error: err}
-	}
-	for i := range req.IsoPackets {
-		if i >= len(urb.IsoPackets) {
-			break
-		}
-		req.IsoPackets[i].ActualLength = int32(urb.IsoPackets[i].Length)
-		req.IsoPackets[i].Status = vboxusbStatusToUSBIP(urb.IsoPackets[i].Status)
-	}
-	resp := URBResponse{Status: status, ActualLength: int32(urb.Length), IsoPackets: req.IsoPackets}
 	if command.Header.Direction == USBIPDirIn && urb.Length > 0 {
 		end := int(urb.Length)
 		if end > len(req.Buffer) {
@@ -192,7 +192,7 @@ type isoChunk struct {
 // USBSUP_URB carries at most 8 packets, and its per-packet offsets are
 // uint16 relative to the URB buffer, so each sub-URB's buffer pointer is
 // advanced to its first packet to keep those offsets in range.
-func (e *vboxusbEngine) isoSubmitSplit(req URBRequest) URBResponse {
+func (e *vboxusbEngine) isoSubmit(req URBRequest) URBResponse {
 	command := req.Command
 	packets := command.IsoPackets
 	for i := range packets {
@@ -228,8 +228,7 @@ func (e *vboxusbEngine) isoSubmitSplit(req URBRequest) URBResponse {
 	}
 
 	urbs := make([]*vboxusb.URB, len(chunks))
-	submitErrors := make([]error, len(chunks))
-	var wg sync.WaitGroup
+
 	for chunkIndex, chunk := range chunks {
 		pkts := make([]vboxusb.IsoPacket, chunk.count)
 		for i := range chunk.count {
@@ -249,18 +248,16 @@ func (e *vboxusbEngine) isoSubmitSplit(req URBRequest) URBResponse {
 			IsoPackets: pkts,
 		}
 		urbs[chunkIndex] = urb
-		wg.Add(1)
-		go func(chunkIndex int, urb *vboxusb.URB) {
-			defer wg.Done()
-			submitErrors[chunkIndex] = e.device.SendURB(urb)
-		}(chunkIndex, urb)
 	}
-	wg.Wait()
-
+	submitErrors := e.device.SendURBs(urbs)
+	var overallStatus int32
 	for chunkIndex, chunk := range chunks {
 		status, ok := classifyURBError(submitErrors[chunkIndex])
 		if !ok {
 			return URBResponse{Error: submitErrors[chunkIndex]}
+		}
+		if overallStatus == 0 {
+			overallStatus = status
 		}
 		urb := urbs[chunkIndex]
 		for i := range chunk.count {
@@ -280,7 +277,7 @@ func (e *vboxusbEngine) isoSubmitSplit(req URBRequest) URBResponse {
 	for i := range req.IsoPackets {
 		total += int64(req.IsoPackets[i].ActualLength)
 	}
-	resp := URBResponse{Status: 0, ActualLength: int32(total), IsoPackets: req.IsoPackets}
+	resp := URBResponse{Status: overallStatus, ActualLength: int32(total), IsoPackets: req.IsoPackets}
 	if command.Header.Direction == USBIPDirIn && total > 0 {
 		resp.Buffer = req.Buffer
 	}

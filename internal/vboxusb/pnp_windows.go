@@ -58,6 +58,8 @@ type USBDeviceInfo struct {
 	Speed             DeviceSpeed
 	Captured          bool
 	Product           string
+	Serial            string
+	BulkOutPacketSize [16]uint16
 }
 
 var devpkeyDeviceBusReportedDeviceDesc = windows.DEVPROPKEY{
@@ -143,6 +145,8 @@ func EnumerateUSBDevices() ([]USBDeviceInfo, error) {
 			info.DeviceSubClass = descriptor.deviceSubClass
 			info.DeviceProtocol = descriptor.deviceProtocol
 			info.DescriptorFromHub = true
+			info.Serial = descriptor.serial
+			info.BulkOutPacketSize = descriptor.bulkOutPacketSize
 		}
 		out = append(out, info)
 	}
