@@ -99,7 +99,7 @@ func (h *darwinExportHost) Reconcile(isReserved func(busid string) bool) (Export
 	)
 	for busid, info := range desired {
 		export, ok := current[busid]
-		if ok && export.registryID == info.registryID {
+		if ok && !export.stale && export.registryID == info.registryID {
 			continue
 		}
 		if ok {

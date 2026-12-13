@@ -71,6 +71,7 @@ func linuxUSBIPStatusReason(status int) string {
 	}
 }
 
+// The active configuration and its interfaces change during enumeration.
 type linuxExportIdentity struct {
 	BusNum         uint32
 	DevNum         uint32
@@ -81,11 +82,8 @@ type linuxExportIdentity struct {
 	DeviceClass    uint8
 	DeviceSubClass uint8
 	DeviceProtocol uint8
-	ConfigValue    uint8
 	NumConfigs     uint8
-	NumInterfaces  uint8
 	Serial         string
-	Interfaces     []DeviceInterface
 }
 
 func newLinuxExportIdentity(descriptor sysfsDevice) linuxExportIdentity {
@@ -99,31 +97,9 @@ func newLinuxExportIdentity(descriptor sysfsDevice) linuxExportIdentity {
 		DeviceClass:    descriptor.DeviceClass,
 		DeviceSubClass: descriptor.DeviceSubClass,
 		DeviceProtocol: descriptor.DeviceProtocol,
-		ConfigValue:    descriptor.ConfigValue,
 		NumConfigs:     descriptor.NumConfigs,
-		NumInterfaces:  descriptor.NumInterfaces,
 		Serial:         descriptor.Serial,
-		Interfaces:     slices.Clone(descriptor.Interfaces),
 	}
-}
-
-func (i linuxExportIdentity) Equal(other linuxExportIdentity) bool {
-	if i.BusNum != other.BusNum ||
-		i.DevNum != other.DevNum ||
-		i.Speed != other.Speed ||
-		i.VendorID != other.VendorID ||
-		i.ProductID != other.ProductID ||
-		i.BCDDevice != other.BCDDevice ||
-		i.DeviceClass != other.DeviceClass ||
-		i.DeviceSubClass != other.DeviceSubClass ||
-		i.DeviceProtocol != other.DeviceProtocol ||
-		i.ConfigValue != other.ConfigValue ||
-		i.NumConfigs != other.NumConfigs ||
-		i.NumInterfaces != other.NumInterfaces ||
-		i.Serial != other.Serial {
-		return false
-	}
-	return slices.Equal(i.Interfaces, other.Interfaces)
 }
 
 type linuxExportHost struct {
@@ -251,7 +227,7 @@ func classifyLinuxReconcile(current map[string]*linuxExport, desired map[string]
 	for busid, export := range current {
 		device, wanted := remainingDesired[busid]
 		reserved := isReserved(busid)
-		identityMatches := wanted && export.identity.Equal(newLinuxExportIdentity(device))
+		identityMatches := wanted && export.identity == newLinuxExportIdentity(device)
 		switch {
 		case export.stale:
 			if reserved {
@@ -329,6 +305,14 @@ func (h *linuxExportHost) Reconcile(isReserved func(busid string) bool) (ExportI
 	maps.Copy(committed, current)
 	var reconcileErrors []error
 
+	for busid, export := range current {
+		if device, found := desired[busid]; found && !isReserved(busid) && export.identity == newLinuxExportIdentity(device) &&
+			(device.ConfigValue != export.descriptor.ConfigValue || !slices.Equal(device.Interfaces, export.descriptor.Interfaces)) {
+			updated := *export
+			updated.descriptor = device
+			committed[busid] = &updated
+		}
+	}
 	for _, busid := range plan.toStale {
 		cloned := cloneLinuxExport(committed[busid])
 		cloned.stale = true
@@ -402,11 +386,6 @@ func (h *linuxExportHost) Reconcile(isReserved func(busid string) bool) (ExportI
 }
 
 func (h *linuxExportHost) FinishImport(busid string) (bool, error) {
-	err := writeSysfs(filepath.Join(sysBusUSBDevices, busid, "usbip_sockfd"), "-1")
-	if err != nil && !os.IsNotExist(err) && !isMissingUSBDeviceError(err) {
-		h.logger.Debug("release ", busid, " from usbip-host: ", err)
-	}
-	waitForUsbipStatusCleared(h.runCtx, busid)
 	h.access.Lock()
 	export, ok := h.exports[busid]
 	h.access.Unlock()
@@ -423,7 +402,7 @@ func (h *linuxExportHost) FinishImport(busid string) (bool, error) {
 	if releaseErr != nil {
 		h.logger.Warn("release stale ", busid, ": ", releaseErr)
 	}
-	return true, E.Errors(err, releaseErr)
+	return true, releaseErr
 }
 
 func (h *linuxExportHost) snapshotSelf() map[string]Export {
@@ -443,7 +422,6 @@ func snapshotLinuxExports(exports map[string]*linuxExport) map[string]Export {
 func cloneLinuxExport(export *linuxExport) *linuxExport {
 	clone := *export
 	clone.descriptor.Interfaces = slices.Clone(export.descriptor.Interfaces)
-	clone.identity.Interfaces = slices.Clone(export.identity.Interfaces)
 	return &clone
 }
 
@@ -492,7 +470,7 @@ func (h *linuxExportHost) probeDesiredBoundExport(busid string, desired *sysfsDe
 	descriptor, err := readSysfsDevice(busid, filepath.Join(sysBusUSBDevices, busid))
 	if err != nil {
 		descriptor = *desired
-	} else if !newLinuxExportIdentity(descriptor).Equal(newLinuxExportIdentity(*desired)) {
+	} else if newLinuxExportIdentity(descriptor) != newLinuxExportIdentity(*desired) {
 		return nil, false, nil
 	}
 	return h.newExport(descriptor, originalDriver), true, nil
@@ -550,7 +528,9 @@ func (h *linuxExportHost) bindOneOnce(d *sysfsDevice) (*linuxExport, error) {
 	}
 	if driver == "usbip-host" {
 		h.logger.Info("device ", d.BusID, " already bound to usbip-host; adopting")
-		return h.newExport(*d, ""), nil
+		export := h.newExport(*d, "")
+		export.adopted = true
+		return export, nil
 	}
 	if driver != "" {
 		err = writeSysfs(filepath.Join("/sys/bus/usb/drivers", driver, "unbind"), d.BusID)
@@ -583,15 +563,23 @@ func (h *linuxExportHost) bindOneOnce(d *sysfsDevice) (*linuxExport, error) {
 }
 
 func (h *linuxExportHost) releaseExport(export *linuxExport) error {
+	if export.adopted {
+		return nil
+	}
+	descriptor, readErr := readSysfsDevice(export.busid, filepath.Join(sysBusUSBDevices, export.busid))
+	if readErr != nil && !isMissingUSBDeviceError(readErr) {
+		return readErr
+	}
+	if readErr == nil && newLinuxExportIdentity(descriptor) != export.identity {
+		return nil
+	}
 	status, statusErr := readUsbipStatus(export.busid)
-	if statusErr != nil && !os.IsNotExist(statusErr) && !isMissingUSBDeviceError(statusErr) {
+	if statusErr != nil && !isMissingUSBDeviceError(statusErr) {
 		return statusErr
 	}
 	if statusErr == nil && status == usbipStatusUsed {
-		err := writeSysfs(filepath.Join(sysBusUSBDevices, export.busid, "usbip_sockfd"), "-1")
-		if err != nil && !os.IsNotExist(err) {
-			return err
-		}
+		// A different process may have acquired this export.
+		return nil
 	}
 	err := writeSysfs(filepath.Join(sysUsbipHostDriver, "unbind"), export.busid)
 	if err != nil && !os.IsNotExist(err) && !isMissingUSBDeviceError(err) {
@@ -604,26 +592,10 @@ func (h *linuxExportHost) releaseExport(export *linuxExport) error {
 	if delErr != nil {
 		delErr = E.Cause(delErr, "match_busid del ", export.busid)
 	}
-	descriptor, err := readSysfsDevice(export.busid, filepath.Join(sysBusUSBDevices, export.busid))
-	if err != nil {
-		if os.IsNotExist(err) || isMissingUSBDeviceError(err) {
-			h.logger.Info("removed export state for ", export.busid)
-			return delErr
-		}
-		return E.Errors(delErr, E.Cause(err, "read current device ", export.busid))
+	if readErr != nil {
+		return delErr
 	}
-	if export.originalDriver != "" && export.identity.Equal(newLinuxExportIdentity(descriptor)) {
-		err = writeSysfs(filepath.Join("/sys/bus/usb/drivers", export.originalDriver, "bind"), export.busid)
-		if err == nil {
-			h.logger.Info("restored ", export.busid, " to ", export.originalDriver)
-			return delErr
-		}
-		h.logger.Warn("bind ", export.busid, " back to ", export.originalDriver, ": ", err)
-	}
-	// Device replaced while exported, original driver unknown, or the
-	// precise re-bind failed. The USB core never re-probes a driverless
-	// device on its own — without an explicit re-probe the device stays
-	// dead until physically replugged.
+	// The usbip-host rebind operation also retires the kernel's match entry.
 	err = h.reprobeDevice(export.busid)
 	if err != nil {
 		return E.Errors(delErr, E.Cause(err, "re-probe ", export.busid))
@@ -662,6 +634,7 @@ type linuxExport struct {
 	descriptor     sysfsDevice
 	identity       linuxExportIdentity
 	originalDriver string
+	adopted        bool
 	logger         logger.ContextLogger
 	stale          bool
 }
@@ -735,6 +708,10 @@ func (e *linuxExport) NewServerDataSession(ctx context.Context, conn net.Conn) (
 	if e.stale {
 		return nil, E.New("linux export ", e.busid, " is stale")
 	}
+	device, err := readSysfsDevice(e.busid, filepath.Join(sysBusUSBDevices, e.busid))
+	if err != nil || newLinuxExportIdentity(device) != e.identity {
+		return nil, E.New("linux export ", e.busid, " is no longer present")
+	}
 	handoff, err := newKernelHandoffSession(ctx, conn, e.logger, "server", e.busid)
 	if err != nil {
 		return nil, E.Cause(err, "prepare handoff")
@@ -749,10 +726,7 @@ func (e *linuxExport) NewServerDataSession(ctx context.Context, conn net.Conn) (
 		handoff.abortPreservingConn()
 		return nil, E.Cause(err, "hand off ", e.busid, " to kernel")
 	}
-	closeErr := handoff.closeKernelFD()
-	if closeErr != nil {
-		e.logger.Debug("close kernel fd ", e.busid, ": ", closeErr)
-	}
+	handoff.exported = true
 	return handoff, nil
 }
 

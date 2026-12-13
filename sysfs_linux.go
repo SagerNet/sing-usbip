@@ -203,7 +203,7 @@ const finishImportStatusTimeout = 2 * time.Second
 
 const finishImportStatusPollInterval = 25 * time.Millisecond
 
-// Writing -1 to usbip_sockfd only schedules the kernel-side down event;
+// Socket shutdown only schedules the kernel-side down event.
 // usbip_status stays "used" until the kernel finishes.
 func waitForUsbipStatusCleared(ctx context.Context, busid string) {
 	deadline := time.Now().Add(finishImportStatusTimeout)

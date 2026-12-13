@@ -26,7 +26,6 @@ type DynamicHost struct {
 	closed     bool
 	nextDevNum uint32
 	exports    map[string]*dynamicExport
-	lastKeys   map[string]struct{}
 	events     chan struct{}
 }
 
@@ -35,10 +34,9 @@ func NewDynamicHost(contextLogger logger.ContextLogger) *DynamicHost {
 		contextLogger = logger.NOP()
 	}
 	return &DynamicHost{
-		logger:   contextLogger,
-		exports:  make(map[string]*dynamicExport),
-		lastKeys: make(map[string]struct{}),
-		events:   make(chan struct{}, 1),
+		logger:  contextLogger,
+		exports: make(map[string]*dynamicExport),
+		events:  make(chan struct{}, 1),
 	}
 }
 
@@ -63,28 +61,14 @@ func (h *DynamicHost) Events() (<-chan struct{}, error) {
 	return h.events, nil
 }
 
-func (h *DynamicHost) Reconcile(isReserved func(busid string) bool) (ExportInventory, error) {
+func (h *DynamicHost) Reconcile(_ func(string) bool) (ExportInventory, error) {
 	h.access.Lock()
 	defer h.access.Unlock()
 	snapshot := make(map[string]Export, len(h.exports))
-	current := make(map[string]struct{}, len(h.exports))
 	for busid, export := range h.exports {
 		snapshot[busid] = export
-		current[busid] = struct{}{}
 	}
-	var released, revoked []string
-	for busid := range h.lastKeys {
-		_, stillPresent := current[busid]
-		switch {
-		case stillPresent:
-		case isReserved(busid):
-			revoked = append(revoked, busid)
-		default:
-			released = append(released, busid)
-		}
-	}
-	h.lastKeys = current
-	return ExportInventory{Exports: snapshot, Released: released, Revoked: revoked}, nil
+	return ExportInventory{Exports: snapshot}, nil
 }
 
 func (h *DynamicHost) FinishImport(busid string) (bool, error) {

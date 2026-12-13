@@ -24,6 +24,7 @@ type kernelHandoffSession struct {
 	ctx         context.Context
 	logger      logger.ContextLogger
 	side        string
+	exported    bool
 	busid       string
 	conn        net.Conn
 	file        *os.File
@@ -135,6 +136,11 @@ func (h *kernelHandoffSession) Close() error {
 
 	h.signalWake()
 	h.closeOnce.Do(func() {
+		// Shut down only the socket handed to the kernel by this session.
+		// Writing -1 to a reused bus ID can detach another client's device.
+		if h.exported {
+			_ = unix.Shutdown(int(h.file.Fd()), unix.SHUT_RDWR)
+		}
 		h.closeErr = E.Errors(
 			h.closeKernelFD(),
 			common.Close(monitorFile),
@@ -142,6 +148,9 @@ func (h *kernelHandoffSession) Close() error {
 			common.Close(relayConn),
 			common.Close(conn),
 		)
+		if h.exported {
+			waitForUsbipStatusCleared(context.Background(), h.busid)
+		}
 	})
 	h.markDone(nil)
 	return h.closeErr

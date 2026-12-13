@@ -75,7 +75,8 @@ func (h *iosExportHost) Reconcile(isReserved func(busid string) bool) (ExportInv
 	var released, revoked []string
 	for busid, export := range h.exports {
 		info, present := desired[busid]
-		if present && info.registryID == export.registryID {
+		if present && !export.stale && info.registryID == export.registryID {
+			next[busid] = export
 			continue
 		}
 		if isReserved(busid) {

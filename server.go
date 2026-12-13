@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"net"
-	"slices"
 	"sync"
 	"time"
 
@@ -29,12 +28,7 @@ type ServerService struct {
 	access    sync.Mutex
 	closed    bool
 	listeners map[*ServerListener]struct{}
-	sessions  map[DataSession]serverSession
-}
-
-type serverSession struct {
-	device   DeviceKey
-	listener *ServerListener
+	imports   sync.WaitGroup
 }
 
 // ServerListener serves a selection of the devices exported by a ServerService.
@@ -84,7 +78,6 @@ func newServerServiceWithHost(ctx context.Context, cancel context.CancelFunc, se
 		host:          host,
 		ledger:        newExportLedger(serviceLogger),
 		listeners:     make(map[*ServerListener]struct{}),
-		sessions:      make(map[DataSession]serverSession),
 	}
 }
 
@@ -169,7 +162,7 @@ func (l *ServerListener) Addr() net.Addr {
 func (l *ServerListener) allows(device DeviceKey) bool {
 	l.access.Lock()
 	defer l.access.Unlock()
-	return !l.closed && (l.all || l.filter(device))
+	return !l.closed && (l.all || l.filter != nil && l.filter(device))
 }
 
 // SetBusIDs replaces the devices served on the listener; sessions of devices
@@ -185,13 +178,7 @@ func (l *ServerListener) SetDeviceFilter(filter func(DeviceKey) bool) {
 	l.filter = filter
 	l.access.Unlock()
 	l.service.ledger.RefreshListener(l)
-	l.service.closeListenerSessions(l)
-}
-
-func (s *ServerService) closeListenerSessions(listener *ServerListener) {
-	s.closeSessions(func(owner serverSession) bool {
-		return owner.listener == listener && !listener.allows(owner.device)
-	})
+	l.service.ledger.revokeExcluded(l)
 }
 
 func (l *ServerListener) Close() error {
@@ -210,35 +197,16 @@ func (l *ServerListener) Close() error {
 	for _, conn := range s.ledger.CloseSubscribers(l) {
 		_ = conn.Close()
 	}
-	s.closeListenerSessions(l)
+	s.ledger.revokeExcluded(l)
 	return err
 }
 
-func (s *ServerService) closeSessions(match func(owner serverSession) bool) {
-	var sessions []DataSession
-	s.access.Lock()
-	for session, owner := range s.sessions {
-		if match(owner) {
-			sessions = append(sessions, session)
-		}
-	}
-	s.access.Unlock()
-	for _, session := range sessions {
-		_ = session.Close()
-	}
-}
-
 func (s *ServerService) Close() error {
-	if s.cancel != nil {
-		s.cancel()
-	}
-
+	s.reconcileAccess.Lock()
+	s.cancel()
+	s.reconcileAccess.Unlock()
 	s.access.Lock()
 	s.closed = true
-	sessions := make([]DataSession, 0, len(s.sessions))
-	for session := range s.sessions {
-		sessions = append(sessions, session)
-	}
 	listeners := make([]net.Listener, 0, len(s.listeners))
 	for listener := range s.listeners {
 		listeners = append(listeners, listener.listener)
@@ -253,10 +221,7 @@ func (s *ServerService) Close() error {
 		errs = append(errs, listener.Close())
 	}
 
-	for _, session := range sessions {
-		_ = session.Close()
-	}
-
+	s.imports.Wait()
 	s.reconcileAccess.Lock()
 	defer s.reconcileAccess.Unlock()
 	_ = s.host.Close()
@@ -278,7 +243,10 @@ func (s *ServerService) DeviceSnapshot() []ControlDeviceInfo {
 func (s *ServerService) SubscribeDevices(ctx context.Context, listener func([]ControlDeviceInfo)) {
 	id := s.ledger.AddStateListener(listener)
 	defer s.ledger.RemoveStateListener(id)
-	<-ctx.Done()
+	select {
+	case <-ctx.Done():
+	case <-s.ctx.Done():
+	}
 }
 
 func (s *ServerService) listenTCP() (net.Listener, error) {
@@ -319,33 +287,39 @@ func (s *ServerService) eventLoop(events <-chan struct{}) {
 	}
 }
 
-func (s *ServerService) tearDownPreparedSession(busid string, session DataSession) {
-	_ = session.Close()
-	<-session.Done()
-	s.finishImport(busid)
-}
-
-func (s *ServerService) finishImport(busid string) {
+func (s *ServerService) finishImport(reservation *importReservation, opened bool) {
+	defer s.imports.Done()
+	defer reservation.cancel()
+	busid := reservation.export.BusID()
 	s.reconcileAccess.Lock()
-	released, err := s.host.FinishImport(busid)
-	if err != nil {
-		s.logger.Debug("finish import ", busid, ": ", err)
+	revoked := reservation.ctx.Err() != nil
+	var released bool
+	if opened && !revoked {
+		var err error
+		released, err = s.host.FinishImport(busid)
+		if err != nil {
+			s.logger.Debug("finish import ", busid, ": ", err)
+		}
 	}
-	s.ledger.ReleaseImport(busid, released)
+	s.ledger.ReleaseImport(reservation, released)
+	if released || revoked {
+		if err := s.reconcileLocked(true); err != nil {
+			s.logger.Debug("reconcile after ", busid, ": ", err)
+		}
+	} else {
+		s.ledger.BroadcastIfChanged()
+	}
 	s.reconcileAccess.Unlock()
-	if !released {
-		return
-	}
-	err = s.reconcileAndBroadcast(true)
-	if err != nil {
-		s.logger.Debug("reconcile after ", busid, ": ", err)
-	}
 }
 
 func (s *ServerService) reconcileAndBroadcast(notify bool) error {
 	s.reconcileAccess.Lock()
+	defer s.reconcileAccess.Unlock()
+	return s.reconcileLocked(notify)
+}
+
+func (s *ServerService) reconcileLocked(notify bool) error {
 	if s.ctx.Err() != nil {
-		s.reconcileAccess.Unlock()
 		return nil
 	}
 	inventory, err := s.host.Reconcile(s.ledger.IsReserved)
@@ -355,22 +329,11 @@ func (s *ServerService) reconcileAndBroadcast(notify bool) error {
 	} else {
 		s.ledger.SeedBroadcastState()
 	}
-	s.reconcileAccess.Unlock()
-	if len(inventory.Revoked) > 0 {
-		s.closeSessions(func(owner serverSession) bool {
-			return slices.Contains(inventory.Revoked, owner.device.BusID)
-		})
-	}
 	return err
 }
 
 func (s *ServerService) handleStandardConn(conn net.Conn, listener *ServerListener, header OpHeader) {
-	closeConn := true
-	defer func() {
-		if closeConn {
-			_ = conn.Close()
-		}
-	}()
+	defer conn.Close()
 	switch header.Code {
 	case OpReqDevList:
 		entries := s.buildDevListEntries(listener)
@@ -385,7 +348,7 @@ func (s *ServerService) handleStandardConn(conn net.Conn, listener *ServerListen
 			break
 		}
 		_ = conn.SetReadDeadline(time.Time{})
-		closeConn = !s.handleImportBusID(conn, listener, busid)
+		s.handleImportBusID(conn, listener, busid)
 	default:
 		s.logger.Debug(fmt.Sprintf("unknown opcode 0x%04x", header.Code))
 	}
@@ -457,68 +420,64 @@ func (s *ServerService) buildDevListEntries(listener *ServerListener) []DeviceEn
 	return entries
 }
 
-func (s *ServerService) handleImportBusID(conn net.Conn, listener *ServerListener, busid string) bool {
+func (s *ServerService) handleImportBusID(conn net.Conn, listener *ServerListener, busid string) {
 	s.reconcileAccess.Lock()
-	export, device, status := s.ledger.TryReserveForImport(busid, listener)
+	if s.ctx.Err() != nil {
+		s.reconcileAccess.Unlock()
+		return
+	}
+	reservation, status := s.ledger.TryReserveForImport(s.ctx, busid, listener)
+	if reservation != nil {
+		s.imports.Add(1)
+	}
 	s.reconcileAccess.Unlock()
-	if status != OpStatusOK {
+	if reservation == nil {
 		s.logger.Info("import rejected (", (&ImportRejectedError{BusID: busid, Status: status}).Error(), ")")
 		_ = WriteOpRepImport(conn, OpRepImport, status, nil)
-		return false
+		return
 	}
-	return s.handleImportReserved(conn, listener, device, export)
-}
-
-func (s *ServerService) handleImportReserved(conn net.Conn, listener *ServerListener, device DeviceKey, export Export) bool {
-	busid := device.BusID
+	var session DataSession
+	defer func() {
+		if session != nil {
+			_ = session.Close()
+		}
+		s.finishImport(reservation, session != nil)
+	}()
+	stop := closeConnOnContextDone(reservation.ctx, conn)
+	defer stop()
+	export := reservation.export
 	info, err := export.DeviceInfo()
 	if err != nil {
-		s.finishImport(busid)
 		s.logger.Warn("refresh ", busid, ": ", err)
 		_ = WriteOpRepImport(conn, OpRepImport, OpStatusDeviceError, nil)
-		return false
+		return
 	}
-	session, err := export.NewServerDataSession(s.ctx, conn)
+	if reservation.ctx.Err() != nil {
+		return
+	}
+	session, err = export.NewServerDataSession(reservation.ctx, conn)
 	if err != nil {
-		s.finishImport(busid)
 		s.logger.Warn("open data session ", busid, ": ", err)
 		_ = WriteOpRepImport(conn, OpRepImport, OpStatusDeviceError, nil)
-		return false
+		return
+	}
+	if reservation.ctx.Err() != nil {
+		return
 	}
 	s.ledger.BroadcastIfChanged()
 	err = WriteOpRepImport(conn, OpRepImport, OpStatusOK, &info)
 	if err != nil {
 		s.logger.Warn("reply import ", busid, ": ", err)
-		s.tearDownPreparedSession(busid, session)
-		return false
+		return
 	}
-
-	s.access.Lock()
-	if s.closed || !listener.allows(device) || s.ledger.IsRevoked(busid) {
-		s.access.Unlock()
-		s.tearDownPreparedSession(busid, session)
-		return false
-	}
-	s.sessions[session] = serverSession{device: device, listener: listener}
-	s.access.Unlock()
-
 	err = session.Start()
 	if err != nil {
-		s.access.Lock()
-		delete(s.sessions, session)
-		s.access.Unlock()
 		s.logger.Warn("start data session ", busid, ": ", err)
-		s.tearDownPreparedSession(busid, session)
-		return false
+		return
 	}
 	s.logger.Info("attached ", busid, " to remote ", conn.RemoteAddr())
-	go func() {
-		<-session.Done()
-		s.access.Lock()
-		delete(s.sessions, session)
-		s.access.Unlock()
-		_ = session.Close()
-		s.finishImport(busid)
-	}()
-	return true
+	select {
+	case <-session.Done():
+	case <-reservation.ctx.Done():
+	}
 }

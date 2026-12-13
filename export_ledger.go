@@ -1,6 +1,7 @@
 package usbip
 
 import (
+	"context"
 	"maps"
 	"net"
 	"slices"
@@ -23,8 +24,17 @@ type exportLedger struct {
 
 	inventoryAccess sync.Mutex
 	exports         map[string]Export
-	busy            map[string]bool
-	revoked         map[string]bool
+	busy            map[string]*importReservation
+}
+
+// Keep the original device reserved until its session has stopped. A bus ID
+// can be reused by a different device between two inventory updates.
+type importReservation struct {
+	export   Export
+	listener *ServerListener
+	device   DeviceKey
+	ctx      context.Context
+	cancel   context.CancelFunc
 }
 
 type exportSubscriber struct {
@@ -43,78 +53,50 @@ func newExportLedger(logger logger.ContextLogger) *exportLedger {
 		state:          make(map[string]ControlDeviceInfo),
 		stateListeners: make(map[uint64]func([]ControlDeviceInfo)),
 		exports:        make(map[string]Export),
-		busy:           make(map[string]bool),
-		revoked:        make(map[string]bool),
+		busy:           make(map[string]*importReservation),
 	}
-}
-
-func (l *exportLedger) withInventoryWrite(body func() bool) {
-	l.inventoryAccess.Lock()
-	changed := body()
-	l.inventoryAccess.Unlock()
-	if changed {
-		l.BroadcastIfChanged()
-	}
-}
-
-func (l *exportLedger) withInventoryRead(body func()) {
-	l.inventoryAccess.Lock()
-	defer l.inventoryAccess.Unlock()
-	body()
-}
-
-func (l *exportLedger) withInventoryWriteQuiet(body func()) {
-	l.inventoryAccess.Lock()
-	defer l.inventoryAccess.Unlock()
-	body()
 }
 
 func (l *exportLedger) IsReserved(busid string) bool {
-	var reserved bool
-	l.withInventoryRead(func() {
-		reserved = l.busy[busid]
-	})
-	return reserved
+	l.inventoryAccess.Lock()
+	defer l.inventoryAccess.Unlock()
+	return l.busy[busid] != nil
 }
 
 func (l *exportLedger) AvailableExports() []Export {
-	var out []Export
-	l.withInventoryRead(func() {
-		out = make([]Export, 0, len(l.exports))
-		for busid, export := range l.exports {
-			if l.busy[busid] {
-				continue
-			}
+	l.inventoryAccess.Lock()
+	out := make([]Export, 0, len(l.exports))
+	for busid, export := range l.exports {
+		if l.busy[busid] == nil {
 			out = append(out, export)
 		}
-	})
+	}
+	l.inventoryAccess.Unlock()
 	slices.SortFunc(out, func(a, b Export) int {
 		return strings.Compare(a.BusID(), b.BusID())
 	})
 	return out
 }
 
-func (l *exportLedger) IsRevoked(busid string) bool {
-	var revoked bool
-	l.withInventoryRead(func() {
-		revoked = l.revoked[busid]
-	})
-	return revoked
+func (l *exportLedger) ApplyHostSnapshot(inventory ExportInventory) {
+	l.inventoryAccess.Lock()
+	defer l.inventoryAccess.Unlock()
+	l.exports = inventory.Exports
+	for busid, reservation := range l.busy {
+		if l.exports[busid] != reservation.export || slices.Contains(inventory.Revoked, busid) {
+			reservation.cancel()
+		}
+	}
 }
 
-func (l *exportLedger) ApplyHostSnapshot(inventory ExportInventory) {
-	l.withInventoryWriteQuiet(func() {
-		l.exports = inventory.Exports
-		for _, busid := range inventory.Released {
-			delete(l.busy, busid)
-			delete(l.revoked, busid)
+func (l *exportLedger) revokeExcluded(listener *ServerListener) {
+	l.inventoryAccess.Lock()
+	defer l.inventoryAccess.Unlock()
+	for _, reservation := range l.busy {
+		if reservation.listener == listener && !listener.allows(reservation.device) {
+			reservation.cancel()
 		}
-		for _, busid := range inventory.Revoked {
-			if l.busy[busid] {
-				l.revoked[busid] = true
-			}
-		}
-	})
+	}
 }
 
 func (l *exportLedger) SeedBroadcastState() {
@@ -163,36 +145,38 @@ func (l *exportLedger) RemoveStateListener(id uint64) {
 	l.broadcastAccess.Unlock()
 }
 
-func (l *exportLedger) TryReserveForImport(busid string, listener *ServerListener) (Export, DeviceKey, uint32) {
-	l.broadcastAccess.Lock()
-	device, found := l.state[busid]
-	l.broadcastAccess.Unlock()
-	key := device.deviceKey()
-	if !found || !listener.allows(key) {
-		return nil, DeviceKey{}, OpStatusNoDevice
-	}
+func (l *exportLedger) TryReserveForImport(ctx context.Context, busid string, listener *ServerListener) (*importReservation, uint32) {
 	l.inventoryAccess.Lock()
 	defer l.inventoryAccess.Unlock()
 	export, found := l.exports[busid]
 	if !found {
-		return nil, DeviceKey{}, OpStatusNoDevice
+		return nil, OpStatusNoDevice
 	}
-	if l.busy[busid] {
-		return nil, DeviceKey{}, OpStatusDeviceBusy
+	snapshot := export.Snapshot(false)
+	key := entryDeviceKey(snapshot.Entry)
+	if !listener.allows(key) {
+		return nil, OpStatusNoDevice
 	}
-	l.busy[busid] = true
-	return export, key, OpStatusOK
+	if l.busy[busid] != nil || snapshot.State == DeviceStateAttached {
+		return nil, OpStatusDeviceBusy
+	}
+	if snapshot.State != DeviceStateIdle {
+		return nil, OpStatusDeviceError
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	reservation := &importReservation{export: export, device: key, listener: listener, ctx: ctx, cancel: cancel}
+	l.busy[busid] = reservation
+	return reservation, OpStatusOK
 }
 
-func (l *exportLedger) ReleaseImport(busid string, removeExport bool) {
-	l.withInventoryWrite(func() bool {
-		delete(l.busy, busid)
-		delete(l.revoked, busid)
-		if removeExport {
-			delete(l.exports, busid)
-		}
-		return true
-	})
+func (l *exportLedger) ReleaseImport(reservation *importReservation, removeExport bool) {
+	busid := reservation.device.BusID
+	l.inventoryAccess.Lock()
+	defer l.inventoryAccess.Unlock()
+	delete(l.busy, busid)
+	if removeExport && l.exports[busid] == reservation.export {
+		delete(l.exports, busid)
+	}
 }
 
 func (l *exportLedger) Subscribe(conn net.Conn, listener *ServerListener) *exportSubscriber {
@@ -261,11 +245,10 @@ func (l *exportLedger) CloseAllSubscribers() []net.Conn {
 }
 
 func (l *exportLedger) ResetForClose() {
-	l.withInventoryWriteQuiet(func() {
-		l.exports = make(map[string]Export)
-		l.busy = make(map[string]bool)
-		l.revoked = make(map[string]bool)
-	})
+	l.inventoryAccess.Lock()
+	l.exports = nil
+	l.busy = nil
+	l.inventoryAccess.Unlock()
 }
 
 func (l *exportLedger) snapshotDeviceState() []ControlDeviceInfo {
@@ -273,13 +256,12 @@ func (l *exportLedger) snapshotDeviceState() []ControlDeviceInfo {
 		export Export
 		busy   bool
 	}
-	var entries []entry
-	l.withInventoryRead(func() {
-		entries = make([]entry, 0, len(l.exports))
-		for busid, export := range l.exports {
-			entries = append(entries, entry{export: export, busy: l.busy[busid]})
-		}
-	})
+	l.inventoryAccess.Lock()
+	entries := make([]entry, 0, len(l.exports))
+	for busid, export := range l.exports {
+		entries = append(entries, entry{export: export, busy: l.busy[busid] != nil})
+	}
+	l.inventoryAccess.Unlock()
 	if len(entries) == 0 {
 		return nil
 	}
