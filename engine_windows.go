@@ -4,6 +4,7 @@ package usbip
 
 import (
 	"sync"
+	"sync/atomic"
 
 	"github.com/sagernet/sing-usbip/internal/vboxusb"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -14,6 +15,7 @@ type vboxusbEngine struct {
 	busID      string
 	pipeAccess sync.Mutex
 	packetSize [16]uint16
+	aborted    [256]atomic.Bool
 }
 
 func newVBoxUSBEngine(device *vboxusb.Device, info vboxusb.USBDeviceInfo) *vboxusbEngine {
@@ -31,19 +33,30 @@ func (e *vboxusbEngine) Submit(req URBRequest) URBResponse {
 		if trapped {
 			return response
 		}
-		return e.controlSubmit(req)
 	}
-	if command.NumberOfPackets > 0 {
-		return e.isoSubmit(req)
+	e.aborted[req.Endpoint].Store(false)
+	var response URBResponse
+	if command.Header.Endpoint == 0 {
+		response = e.controlSubmit(req)
+	} else if command.NumberOfPackets > 0 {
+		response = e.isoSubmit(req)
+	} else {
+		transferType := vboxusb.TransferTypeBulk
+		if command.Interval > 0 {
+			transferType = vboxusb.TransferTypeInterrupt
+		}
+		response = e.bulkSubmit(req, transferType)
 	}
-	transferType := vboxusb.TransferTypeBulk
-	if command.Interval > 0 {
-		transferType = vboxusb.TransferTypeInterrupt
+	// VBoxUSB completes URBs canceled by USB_ABORT_ENDPOINT with
+	// USBSUP_XFER_STALL.
+	if response.Status == usbipStatusEPIPE && e.aborted[req.Endpoint].Load() {
+		response.Status = usbipStatusECONNRESET
 	}
-	return e.bulkSubmit(req, transferType)
+	return response
 }
 
 func (e *vboxusbEngine) AbortEndpoint(endpoint uint8) error {
+	e.aborted[endpoint].Store(true)
 	return e.device.AbortEndpoint(endpoint)
 }
 
