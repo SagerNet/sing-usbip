@@ -245,7 +245,7 @@ func (e *usbfsEngine) standardControl(setup [8]byte) (URBResponse, bool) {
 	case setup[0] == 1 && setup[1] == 11:
 		arg := [2]uint32{index, value}
 		err = usbfsIoctl(e.fd, usbfsSetInterface, unsafe.Pointer(&arg))
-	case setup[0] == 2 && setup[1] == 1 && value == 0:
+	case setup[0] == 2 && setup[1] == 1 && value == 0 && index&0x7f != 0:
 		err = usbfsIoctl(e.fd, usbfsClearHalt, unsafe.Pointer(&index))
 	default:
 		return URBResponse{}, false
