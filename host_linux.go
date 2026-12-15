@@ -528,9 +528,7 @@ func (h *linuxExportHost) bindOneOnce(d *sysfsDevice) (*linuxExport, error) {
 	}
 	if driver == "usbip-host" {
 		h.logger.Info("device ", d.BusID, " already bound to usbip-host; adopting")
-		export := h.newExport(*d, "")
-		export.adopted = true
-		return export, nil
+		return h.newExport(*d, ""), nil
 	}
 	if driver != "" {
 		err = writeSysfs(filepath.Join("/sys/bus/usb/drivers", driver, "unbind"), d.BusID)
@@ -563,24 +561,6 @@ func (h *linuxExportHost) bindOneOnce(d *sysfsDevice) (*linuxExport, error) {
 }
 
 func (h *linuxExportHost) releaseExport(export *linuxExport) error {
-	if export.adopted {
-		return nil
-	}
-	descriptor, readErr := readSysfsDevice(export.busid, filepath.Join(sysBusUSBDevices, export.busid))
-	if readErr != nil && !isMissingUSBDeviceError(readErr) {
-		return readErr
-	}
-	if readErr == nil && newLinuxExportIdentity(descriptor) != export.identity {
-		return nil
-	}
-	status, statusErr := readUsbipStatus(export.busid)
-	if statusErr != nil && !isMissingUSBDeviceError(statusErr) {
-		return statusErr
-	}
-	if statusErr == nil && status == usbipStatusUsed {
-		// A different process may have acquired this export.
-		return nil
-	}
 	err := writeSysfs(filepath.Join(sysUsbipHostDriver, "unbind"), export.busid)
 	if err != nil && !os.IsNotExist(err) && !isMissingUSBDeviceError(err) {
 		return err
@@ -592,7 +572,8 @@ func (h *linuxExportHost) releaseExport(export *linuxExport) error {
 	if delErr != nil {
 		delErr = E.Cause(delErr, "match_busid del ", export.busid)
 	}
-	if readErr != nil {
+	_, err = os.Stat(filepath.Join(sysBusUSBDevices, export.busid))
+	if err != nil {
 		return delErr
 	}
 	// The usbip-host rebind operation also retires the kernel's match entry.
@@ -634,7 +615,6 @@ type linuxExport struct {
 	descriptor     sysfsDevice
 	identity       linuxExportIdentity
 	originalDriver string
-	adopted        bool
 	logger         logger.ContextLogger
 	stale          bool
 }
