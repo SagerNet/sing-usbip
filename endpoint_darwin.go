@@ -5,7 +5,6 @@ package usbip
 import (
 	"context"
 	"errors"
-	"time"
 	"unsafe"
 
 	E "github.com/sagernet/sing/common/exceptions"
@@ -110,13 +109,7 @@ func (e *darwinEndpoint) worker() {
 				e.abortPending(pending, false)
 				return
 			case message := <-e.commandCh:
-				// IOUSBHost may resume a stopped control transfer at the same
-				// message. Let the device finish it before acknowledging a pause.
-				if e.key.endpoint == 0 && message.messageType() == ciMsgEndpointPause && e.waitControlTransfer(pending) {
-					e.finalizePending(pending)
-				} else {
-					e.abortPending(pending, true)
-				}
+				e.abortPending(pending, true)
 				pending = nil
 				if e.handleCommand(message) {
 					return
@@ -166,17 +159,6 @@ func (e *darwinEndpoint) worker() {
 			}
 			pendingDoorbell = true
 		}
-	}
-}
-
-func (e *darwinEndpoint) waitControlTransfer(pending *pendingTransfer) bool {
-	select {
-	case <-pending.transaction.Done():
-		return true
-	case <-time.After(200 * time.Millisecond):
-		return false
-	case <-e.ctx.Done():
-		return false
 	}
 }
 
