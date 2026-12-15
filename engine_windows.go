@@ -159,10 +159,7 @@ func (e *vboxusbEngine) bulkSubmit(req URBRequest, transferType vboxusb.Transfer
 	if status == 0 && transferType == vboxusb.TransferTypeBulk && command.Header.Direction == USBIPDirOut &&
 		command.TransferFlags&usbipTransferFlagZeroPacket != 0 && urb.Length > 0 && urb.Length == uint64(len(req.Buffer)) {
 		size := e.bulkPacketSize(req.Endpoint)
-		if size == 0 {
-			return URBResponse{Status: usbipStatusEIO}
-		}
-		if urb.Length%uint64(size) == 0 {
+		if size != 0 && urb.Length%uint64(size) == 0 {
 			urb.Buffer = nil
 			urb.Length = 0
 			err = e.device.SendURB(urb)

@@ -253,17 +253,14 @@ func (h *windowsExportHost) Reconcile(isReserved func(busid string) bool) (Expor
 	now := time.Now()
 	var released, revoked []string
 	var recheck time.Duration
-	retry := func(after time.Duration) {
-		if recheck == 0 || after < recheck {
-			recheck = after
-		}
-	}
 	for busid, export := range current {
 		info, wanted := desired[busid]
 		_, wasCaptured := export.lastState()
-		if wanted && export.sameDevice(info) && info.Captured {
-			export.markSeen(now, info.InstanceID, true)
-			h.removeFilter(monitor, busid)
+		if wanted && export.sameDevice(info) && (info.Captured || !wasCaptured) {
+			export.markSeen(now, info.InstanceID, info.Captured)
+			if info.Captured {
+				h.removeFilter(monitor, busid)
+			}
 			delete(desired, busid)
 			continue
 		}
@@ -273,12 +270,13 @@ func (h *windowsExportHost) Reconcile(isReserved func(busid string) bool) (Expor
 			continue
 		}
 		info, isPresent := present[busid]
-		if !wasCaptured && (!isPresent || wanted && export.sameDevice(info)) {
+		if !wasCaptured && !isPresent {
 			// The original devnode disappears during a VBoxUSBMon restart.
 			remaining := windowsExportAbsenceGrace - now.Sub(export.seenAt())
 			if remaining > 0 {
-				retry(remaining)
-				delete(desired, busid)
+				if recheck == 0 || remaining < recheck {
+					recheck = remaining
+				}
 				continue
 			}
 		}
@@ -288,12 +286,11 @@ func (h *windowsExportHost) Reconcile(isReserved func(busid string) bool) (Expor
 	}
 	for busid, info := range desired {
 		if !info.Captured {
-			if err := h.captureDevice(monitor, busid, info); err != nil {
+			err = h.captureDevice(monitor, busid, info)
+			if err != nil {
 				h.logger.Warn("capture ", busid, ": ", err)
-				retry(windowsEnumerateRetryInterval)
 				continue
 			}
-			retry(windowsExportAbsenceGrace)
 		}
 		export := newWindowsExport(info, h.logger)
 		export.markSeen(now, info.InstanceID, info.Captured)
@@ -328,11 +325,12 @@ func (h *windowsExportHost) snapshotSelf() map[string]Export {
 // already-plugged device keeps its function driver until physically
 // replugged.
 func (h *windowsExportHost) captureDevice(monitor *vboxusb.Monitor, busid string, info vboxusb.USBDeviceInfo) error {
-	restart, err := vboxusb.BeginDeviceRestart(info.InstanceID, info.Address)
-	if err != nil {
-		return err
+	restart, restartErr := vboxusb.BeginDeviceRestart(info.InstanceID, info.Address)
+	if restartErr != nil {
+		h.logger.Warn("restart ", busid, " for capture: ", restartErr)
+	} else {
+		defer restart.Finish()
 	}
-	defer restart.Finish()
 	filterID, err := monitor.AddFilter(captureFilter(info))
 	if err != nil {
 		return err
