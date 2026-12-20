@@ -119,7 +119,8 @@ func (c *RemoteClient) Close() error {
 	return nil
 }
 
-// DeviceSnapshot retains the last known devices while the connection is failing.
+// DeviceSnapshot returns nil devices until the first snapshot, then retains
+// the last known devices while the connection is failing.
 func (c *RemoteClient) DeviceSnapshot() ([]ControlDeviceInfo, error) {
 	c.stateAccess.Lock()
 	defer c.stateAccess.Unlock()
@@ -168,7 +169,7 @@ func (c *RemoteClient) updateState(devices []ControlDeviceInfo, err error) {
 	c.listenerAccess.Lock()
 	defer c.listenerAccess.Unlock()
 	c.stateAccess.Lock()
-	changed := !slices.EqualFunc(c.devices, devices, controlDeviceInfoEqual) || errorString(c.err) != errorString(err)
+	changed := (c.devices == nil) != (devices == nil) || !slices.EqualFunc(c.devices, devices, controlDeviceInfoEqual) || errorString(c.err) != errorString(err)
 	c.devices = devices
 	c.err = err
 	c.stateAccess.Unlock()
