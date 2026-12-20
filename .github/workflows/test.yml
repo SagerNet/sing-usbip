@@ -68,7 +68,7 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: |
           sudo apt-get update
-          sudo apt-get install -y linux-tools-common "linux-tools-$(uname -r)" "linux-modules-extra-$(uname -r)"
+          sudo apt-get install -y linux-tools-common "linux-tools-$(uname -r)"
 
       - name: Run integration tests
         run: go test -v -count=1 -timeout 15m -exec sudo ./...
@@ -134,7 +134,7 @@ jobs:
             UserKnownHostsFile /dev/null
             LogLevel ERROR
           EOF
-          for i in $(seq 1 60); do
+          for _ in $(seq 1 60); do
             if ssh -F ssh_config -o ConnectTimeout=5 vm true 2>/dev/null; then
               exit 0
             fi

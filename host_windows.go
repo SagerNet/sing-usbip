@@ -368,7 +368,6 @@ func captureFilter(info vboxusb.USBDeviceInfo) vboxusb.Filter {
 // Without a restart to re-bind the original function driver, a released
 // device stays dead to Windows until physically replugged.
 func (h *windowsExportHost) releaseDevice(monitor *vboxusb.Monitor, busid string, export *windowsExport, info vboxusb.USBDeviceInfo, isPresent bool) {
-
 	var restart *vboxusb.DeviceRestart
 	if isPresent && info.Captured && !export.info.Captured && export.sameDevice(info) {
 		var err error

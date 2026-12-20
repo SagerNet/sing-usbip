@@ -406,7 +406,7 @@ func TestUSBIPLinuxReconcileReleaseRestoresOriginalDriver(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "usbip-host", driver)
 
-	host.matches = nil
+	host.matches = []DeviceMatch{}
 	inventory, err = host.Reconcile(func(string) bool { return false })
 	require.NoError(t, err)
 	require.Equal(t, []string{gadget.busid}, inventory.Released)
