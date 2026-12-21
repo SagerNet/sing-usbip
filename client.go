@@ -92,13 +92,13 @@ func (c *ClientService) wants(device ControlDeviceInfo) bool {
 
 // A standard DEVLIST omits devices in use, including our own imports.
 // Let the data session signal detach instead of cancelling on omission.
-func (c *ClientService) updateDevices(devices []ControlDeviceInfo, err error) {
-	if err != nil {
+func (c *ClientService) updateDevices(snapshot RemoteSnapshot) {
+	if !snapshot.Connected {
 		return
 	}
 	c.workerAccess.Lock()
 	defer c.workerAccess.Unlock()
-	for _, device := range devices {
+	for _, device := range snapshot.Devices {
 		busid := device.BusID
 		if _, started := c.workers[busid]; started || !c.wants(device) {
 			continue
@@ -111,16 +111,16 @@ func (c *ClientService) updateDevices(devices []ControlDeviceInfo, err error) {
 func (c *ClientService) runBusIDLoop(busid string) {
 	for c.ctx.Err() == nil {
 		c.workerAccess.Lock()
-		devices, err := c.remote.DeviceSnapshot()
-		index := slices.IndexFunc(devices, func(device ControlDeviceInfo) bool { return device.BusID == busid })
-		if err != nil || index < 0 || !c.wants(devices[index]) {
+		snapshot := c.remote.Snapshot()
+		index := slices.IndexFunc(snapshot.Devices, func(device ControlDeviceInfo) bool { return device.BusID == busid })
+		if !snapshot.Connected || index < 0 || !c.wants(snapshot.Devices[index]) {
 			delete(c.workers, busid)
 			c.workerAccess.Unlock()
 			return
 		}
 		c.workerAccess.Unlock()
 
-		session, err := c.attemptAttach(devices[index])
+		session, err := c.attemptAttach(snapshot.Devices[index])
 		if err != nil {
 			if c.ctx.Err() != nil {
 				return

@@ -172,6 +172,7 @@ type usbfsTransfer struct {
 	buffer      []byte
 	control     bool
 	directionIn bool
+	discarded   bool
 	done        chan URBResponse
 	pinner      runtime.Pinner
 }
@@ -323,8 +324,11 @@ func (e *usbfsEngine) AbortEndpoint(endpoint uint8) error {
 	e.access.Lock()
 	defer e.access.Unlock()
 	for _, transfer := range e.pending {
-		if transfer.urb.Endpoint == endpoint {
-			_ = usbfsIoctl(e.fd, usbfsDiscardURB, unsafe.Pointer(&transfer.urb))
+		if transfer.urb.Endpoint != endpoint {
+			continue
+		}
+		if usbfsIoctl(e.fd, usbfsDiscardURB, unsafe.Pointer(&transfer.urb)) == nil {
+			transfer.discarded = true
 		}
 	}
 	return nil
@@ -416,6 +420,10 @@ func (e *usbfsEngine) buildResponse(transfer *usbfsTransfer) URBResponse {
 	response := URBResponse{
 		Status:       transfer.urb.Status,
 		ActualLength: transfer.urb.ActualLength,
+	}
+	// usbfs completes an active URB killed by DISCARDURB with -ENOENT.
+	if transfer.discarded && response.Status == usbipStatusENOENT {
+		response.Status = usbipStatusECONNRESET
 	}
 	if !transfer.directionIn || transfer.urb.ActualLength <= 0 {
 		return response

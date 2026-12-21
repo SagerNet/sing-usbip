@@ -9,6 +9,13 @@ type DeviceKey struct {
 	Serial    string
 }
 
+func (d DeviceKey) identity() DeviceKey {
+	if d.Serial != "" {
+		d.BusID = ""
+	}
+	return d
+}
+
 func matches(m DeviceMatch, d DeviceKey) bool {
 	if m.IsZero() {
 		return false

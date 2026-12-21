@@ -61,6 +61,12 @@ type RemoteClientOptions struct {
 	ServerAddress M.Socksaddr
 }
 
+type RemoteSnapshot struct {
+	Devices   []ControlDeviceInfo
+	Connected bool
+	Err       error
+}
+
 type RemoteClient struct {
 	ctx        context.Context
 	cancel     context.CancelFunc
@@ -71,12 +77,11 @@ type RemoteClient struct {
 	startOnce  sync.Once
 
 	stateAccess sync.Mutex
-	devices     []ControlDeviceInfo
-	err         error
+	state       RemoteSnapshot
 
 	listenerAccess sync.Mutex
 	nextListenerID uint64
-	listeners      map[uint64]func([]ControlDeviceInfo, error)
+	listeners      map[uint64]func(RemoteSnapshot)
 }
 
 func NewRemoteClient(ctx context.Context, options RemoteClientOptions) (*RemoteClient, error) {
@@ -103,7 +108,7 @@ func NewRemoteClient(ctx context.Context, options RemoteClientOptions) (*RemoteC
 		dialer:     outboundDialer,
 		serverAddr: serverAddress,
 		done:       make(chan struct{}),
-		listeners:  make(map[uint64]func([]ControlDeviceInfo, error)),
+		listeners:  make(map[uint64]func(RemoteSnapshot)),
 	}, nil
 }
 
@@ -119,33 +124,20 @@ func (c *RemoteClient) Close() error {
 	return nil
 }
 
-// DeviceSnapshot returns nil devices until the first snapshot, then retains
-// the last known devices while the connection is failing.
-func (c *RemoteClient) DeviceSnapshot() ([]ControlDeviceInfo, error) {
+func (c *RemoteClient) Snapshot() RemoteSnapshot {
 	c.stateAccess.Lock()
 	defer c.stateAccess.Unlock()
-	return c.devices, c.err
-}
-
-func (c *RemoteClient) Devices() []ControlDeviceInfo {
-	devices, _ := c.DeviceSnapshot()
-	return devices
-}
-
-func (c *RemoteClient) Err() error {
-	_, err := c.DeviceSnapshot()
-	return err
+	return c.state
 }
 
 // SubscribeDevices calls listener with the current state and again on every
 // change of the device list or the connection error, until ctx is done.
-func (c *RemoteClient) SubscribeDevices(ctx context.Context, listener func(devices []ControlDeviceInfo, err error)) {
+func (c *RemoteClient) SubscribeDevices(ctx context.Context, listener func(RemoteSnapshot)) {
 	c.listenerAccess.Lock()
 	c.nextListenerID++
 	id := c.nextListenerID
 	c.listeners[id] = listener
-	devices, err := c.DeviceSnapshot()
-	listener(devices, err)
+	listener(c.Snapshot())
 	c.listenerAccess.Unlock()
 	defer func() {
 		c.listenerAccess.Lock()
@@ -169,24 +161,19 @@ func (c *RemoteClient) updateState(devices []ControlDeviceInfo, err error) {
 	c.listenerAccess.Lock()
 	defer c.listenerAccess.Unlock()
 	c.stateAccess.Lock()
-	changed := (c.devices == nil) != (devices == nil) || !slices.EqualFunc(c.devices, devices, controlDeviceInfoEqual) || errorString(c.err) != errorString(err)
-	c.devices = devices
-	c.err = err
+	if err != nil {
+		devices = c.state.Devices
+	}
+	snapshot := RemoteSnapshot{Devices: devices, Connected: err == nil, Err: err}
+	changed := c.state.Connected != snapshot.Connected || !slices.EqualFunc(c.state.Devices, devices, controlDeviceInfoEqual) || errorString(c.state.Err) != errorString(err)
+	c.state = snapshot
 	c.stateAccess.Unlock()
 	if !changed {
 		return
 	}
 	for _, listener := range c.listeners {
-		listener(devices, err)
+		listener(snapshot)
 	}
-}
-
-func (c *RemoteClient) updateDevices(devices []ControlDeviceInfo) {
-	c.updateState(devices, nil)
-}
-
-func (c *RemoteClient) updateError(err error) {
-	c.updateState(c.Devices(), err)
 }
 
 func errorString(err error) string {
@@ -232,7 +219,7 @@ func (c *RemoteClient) run() {
 			immediate = true
 			continue
 		}
-		c.updateError(err)
+		c.updateState(nil, err)
 
 		if errors.Is(err, errControlTransient) {
 			transientStreak++
@@ -265,7 +252,7 @@ func (c *RemoteClient) runSession() error {
 	}
 	c.logger.Debug("polling USB/IP device list on ", c.serverAddr)
 	retryControl := time.Now().Add(time.Minute)
-	c.updateDevices(controlDeviceInfoFromDevList(entries))
+	c.updateState(controlDeviceInfoFromDevList(entries), nil)
 	for {
 		if !sleepCtx(c.ctx, devListPollInterval) {
 			return nil
@@ -277,7 +264,7 @@ func (c *RemoteClient) runSession() error {
 		if err != nil {
 			return E.Cause(err, "poll device list")
 		}
-		c.updateDevices(controlDeviceInfoFromDevList(entries))
+		c.updateState(controlDeviceInfoFromDevList(entries), nil)
 	}
 }
 
@@ -317,7 +304,7 @@ func (c *RemoteClient) runControlSession(conn net.Conn) error {
 			if err != nil {
 				return E.Cause(errImmediateReconnect, "read device snapshot: ", err)
 			}
-			c.updateDevices(sortedControlDeviceInfoValues(controlDeviceInfoMap(snapshot.Devices)))
+			c.updateState(sortedControlDeviceInfoValues(controlDeviceInfoMap(snapshot.Devices)), nil)
 		case controlFramePong:
 		default:
 			return E.Cause(errImmediateReconnect, "unexpected control frame ", message.Frame.Type)

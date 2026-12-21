@@ -37,9 +37,9 @@ type ServerListener struct {
 	listener net.Listener
 	all      bool
 
-	access sync.Mutex
-	closed bool
-	filter func(DeviceKey) bool
+	access  sync.Mutex
+	closed  bool
+	devices map[DeviceKey]struct{}
 }
 
 func NewServerService(ctx context.Context, options ServerOptions) (*ServerService, error) {
@@ -112,25 +112,16 @@ func (s *ServerService) Start() (err error) {
 	return nil
 }
 
-// AddListener serves the devices with the given busids on listener, sharing
-// device state and occupancy with every other listener of the service. The
-// service takes ownership of listener.
-func (s *ServerService) AddListener(listener net.Listener, busids []string) (*ServerListener, error) {
-	return s.serveListener(listener, false, busIDFilter(busids))
+func (s *ServerService) AddListener(listener net.Listener, devices []DeviceKey) (*ServerListener, error) {
+	return s.serveListener(listener, false, devices)
 }
 
-// AddFilteredListener takes ownership of listener. The filter must be safe
-// for concurrent calls and must not call back into the service.
-func (s *ServerService) AddFilteredListener(listener net.Listener, filter func(DeviceKey) bool) (*ServerListener, error) {
-	return s.serveListener(listener, false, filter)
-}
-
-func (s *ServerService) serveListener(listener net.Listener, all bool, filter func(DeviceKey) bool) (*ServerListener, error) {
+func (s *ServerService) serveListener(listener net.Listener, all bool, devices []DeviceKey) (*ServerListener, error) {
 	serverListener := &ServerListener{
 		service:  s,
 		listener: listener,
 		all:      all,
-		filter:   filter,
+		devices:  deviceSet(devices),
 	}
 	s.access.Lock()
 	if s.closed {
@@ -144,15 +135,12 @@ func (s *ServerService) serveListener(listener net.Listener, all bool, filter fu
 	return serverListener, nil
 }
 
-func busIDFilter(busids []string) func(DeviceKey) bool {
-	set := make(map[string]struct{}, len(busids))
-	for _, busid := range busids {
-		set[busid] = struct{}{}
+func deviceSet(devices []DeviceKey) map[DeviceKey]struct{} {
+	selected := make(map[DeviceKey]struct{}, len(devices))
+	for _, device := range devices {
+		selected[device.identity()] = struct{}{}
 	}
-	return func(device DeviceKey) bool {
-		_, allowed := set[device.BusID]
-		return allowed
-	}
+	return selected
 }
 
 func (l *ServerListener) Addr() net.Addr {
@@ -162,20 +150,14 @@ func (l *ServerListener) Addr() net.Addr {
 func (l *ServerListener) allows(device DeviceKey) bool {
 	l.access.Lock()
 	defer l.access.Unlock()
-	return !l.closed && (l.all || l.filter != nil && l.filter(device))
+	_, selected := l.devices[device.identity()]
+	return !l.closed && (l.all || selected)
 }
 
-// SetBusIDs replaces the devices served on the listener; sessions of devices
-// that are no longer served are closed.
-func (l *ServerListener) SetBusIDs(busids []string) {
-	l.SetDeviceFilter(busIDFilter(busids))
-}
-
-// SetDeviceFilter changes the selection and disconnects excluded devices.
-// The filter has the same requirements as in AddFilteredListener.
-func (l *ServerListener) SetDeviceFilter(filter func(DeviceKey) bool) {
+func (l *ServerListener) SetDevices(devices []DeviceKey) {
+	selected := deviceSet(devices)
 	l.access.Lock()
-	l.filter = filter
+	l.devices = selected
 	l.access.Unlock()
 	l.service.ledger.RefreshListener(l)
 	l.service.ledger.revokeExcluded(l)
