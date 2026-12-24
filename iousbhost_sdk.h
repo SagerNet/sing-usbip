@@ -194,6 +194,7 @@ typedef struct {
 } BoxUSBPipeDescriptors;
 
 @interface IOUSBHostPipe : NSObject
+@property(readonly) IOUSBHostInterface *hostInterface;
 @property(readonly) const BoxUSBPipeDescriptors *descriptors;
 - (BOOL)sendIORequestWithData:(nullable NSMutableData *)data
              bytesTransferred:(nullable NSUInteger *)bytesTransferred

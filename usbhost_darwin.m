@@ -6,6 +6,7 @@
 #import <IOKit/IOKitLib.h>
 #import <dispatch/dispatch.h>
 #import <os/lock.h>
+#import <signal.h>
 #import <stdlib.h>
 #import <string.h>
 
@@ -340,8 +341,17 @@ static void box_fill_info_from_device(BoxUSBHostDevice *box, box_usbhost_device_
 	}
 }
 
+static BOOL box_interface_is_open(BoxUSBHostDevice *box, io_service_t service) {
+	for (IOUSBHostInterface *interface in box.interfaces) {
+		if (IOObjectIsEqualTo(interface.ioService, service)) {
+			return YES;
+		}
+	}
+	return NO;
+}
+
+// Opening is exclusive, and a transfer in progress keeps its interface open.
 static void box_load_interfaces(BoxUSBHostDevice *box) {
-	box.interfaces = [NSMutableArray array];
 	io_iterator_t iterator = IO_OBJECT_NULL;
 	kern_return_t kr = IORegistryEntryGetChildIterator(box.device.ioService, kIOServicePlane, &iterator);
 	if (kr != KERN_SUCCESS) {
@@ -349,7 +359,7 @@ static void box_load_interfaces(BoxUSBHostDevice *box) {
 	}
 	io_service_t child = IO_OBJECT_NULL;
 	while ((child = IOIteratorNext(iterator)) != IO_OBJECT_NULL) {
-		if (!IOObjectConformsTo(child, "IOUSBHostInterface")) {
+		if (!IOObjectConformsTo(child, "IOUSBHostInterface") || box_interface_is_open(box, child)) {
 			IOObjectRelease(child);
 			continue;
 		}
@@ -410,11 +420,15 @@ static IOUSBHostInterface *box_interface_for_number(BoxUSBHostDevice *box, uint8
 	return nil;
 }
 
-static void box_refresh_interfaces(BoxUSBHostDevice *box) {
-	[box withStateLock:^{
-		box.pipes = [NSMutableDictionary dictionary];
-		box_load_interfaces(box);
-	}];
+static void box_close_interfaces(BoxUSBHostDevice *box) {
+	for (IOUSBHostPipe *pipe in box.pipes.allValues) {
+		[pipe abortWithOption:IOUSBHostAbortOptionSynchronous error:nil];
+	}
+	[box.pipes removeAllObjects];
+	for (IOUSBHostInterface *interface in box.interfaces) {
+		[interface destroy];
+	}
+	[box.interfaces removeAllObjects];
 }
 
 static uint8_t box_request_direction(IOUSBDeviceRequest request) {
@@ -461,26 +475,39 @@ static BOOL box_handle_set_configuration(BoxUSBHostDevice *box, IOUSBDeviceReque
 #else
 	BOOL matchInterfaces = NO;
 #endif
-	BOOL ok = [box.device configureWithValue:request.wValue matchInterfaces:matchInterfaces error:error];
-	if (ok) {
-		box_refresh_interfaces(box);
-	}
+	__block BOOL ok = NO;
+	__block NSError *configureError = nil;
+	[box withStateLock:^{
+		box_close_interfaces(box);
+		NSError *blockError = nil;
+		ok = [box.device configureWithValue:request.wValue matchInterfaces:matchInterfaces error:&blockError];
+		configureError = blockError;
+		box_load_interfaces(box);
+	}];
+	*error = configureError;
 	return ok;
 }
 
 static BOOL box_handle_set_interface(BoxUSBHostDevice *box, IOUSBDeviceRequest request, NSError **error) {
-	__block IOUSBHostInterface *interface = nil;
+	__block BOOL ok = NO;
+	__block NSError *selectError = nil;
 	[box withStateLock:^{
-		interface = box_interface_for_number(box, request.wIndex & 0xff);
+		IOUSBHostInterface *interface = box_interface_for_number(box, request.wIndex & 0xff);
+		if (interface == nil) {
+			selectError = [NSError errorWithDomain:NSMachErrorDomain code:kIOReturnNotFound userInfo:nil];
+			return;
+		}
+		// This aborts the transfers of the interface and invalidates its pipes.
+		NSError *blockError = nil;
+		ok = [interface selectAlternateSetting:request.wValue error:&blockError];
+		selectError = blockError;
+		for (NSNumber *endpoint in box.pipes.allKeys) {
+			if (box.pipes[endpoint].hostInterface == interface) {
+				[box.pipes removeObjectForKey:endpoint];
+			}
+		}
 	}];
-	if (interface == nil) {
-		*error = [NSError errorWithDomain:NSMachErrorDomain code:kIOReturnNotFound userInfo:nil];
-		return NO;
-	}
-	BOOL ok = [interface selectAlternateSetting:request.wValue error:error];
-	if (ok) {
-		box_refresh_interfaces(box);
-	}
+	*error = selectError;
 	return ok;
 }
 
@@ -699,6 +726,7 @@ box_usbhost_device_t *box_usbhost_device_open(uint64_t registry_id, bool capture
 		}
 #endif
 		box.pipes = [NSMutableDictionary dictionary];
+		box.interfaces = [NSMutableArray array];
 		box_load_interfaces(box);
 		box_fill_info_from_device(box, &info);
 		if (info_out != NULL) {
@@ -725,6 +753,20 @@ void box_usbhost_device_close(box_usbhost_device_t *device) {
 	free(device);
 }
 
+// The kernel aborts a synchronous request when its thread receives a signal,
+// and the Go runtime signals threads to preempt goroutines.
+static sigset_t box_usbhost_block_signals(void) {
+	sigset_t blocked;
+	sigset_t previous;
+	sigfillset(&blocked);
+	pthread_sigmask(SIG_SETMASK, &blocked, &previous);
+	return previous;
+}
+
+static void box_usbhost_restore_signals(sigset_t previous) {
+	pthread_sigmask(SIG_SETMASK, &previous, NULL);
+}
+
 bool box_usbhost_device_control(box_usbhost_device_t *device, const uint8_t setup[8], uint8_t *data, size_t data_len, size_t *actual_out, int32_t *status_out, char **error_out) {
 	BoxUSBHostDevice *box = box_device(device);
 	if (box == nil || setup == NULL) {
@@ -747,7 +789,9 @@ bool box_usbhost_device_control(box_usbhost_device_t *device, const uint8_t setu
 		}
 		NSError *error = nil;
 		NSUInteger actual = 0;
+		sigset_t signals = box_usbhost_block_signals();
 		BOOL ok = box_dispatch_control_request(box, request, payload, &actual, &error);
+		box_usbhost_restore_signals(signals);
 		if (actual_out != NULL) {
 			*actual_out = actual;
 		}
@@ -779,6 +823,7 @@ bool box_usbhost_device_io(box_usbhost_device_t *device, uint8_t endpoint, uint8
 		}
 		NSError *error = nil;
 		NSUInteger actual = 0;
+		sigset_t signals = box_usbhost_block_signals();
 		BOOL ok = [pipe sendIORequestWithData:payload bytesTransferred:&actual completionTimeout:0 error:&error];
 		if (ok && zero_packet && (endpoint & 0x80) == 0 && actual == data_len && data_len > 0) {
 			const __auto_type descriptors = pipe.descriptors;
@@ -790,6 +835,7 @@ bool box_usbhost_device_io(box_usbhost_device_t *device, uint8_t endpoint, uint8
 				}
 			}
 		}
+		box_usbhost_restore_signals(signals);
 		if (actual_out != NULL) {
 			*actual_out = actual;
 		}
@@ -834,12 +880,14 @@ bool box_usbhost_device_iso(box_usbhost_device_t *device, uint8_t endpoint, uint
 		// int32 bit pattern through uint32 so a Go-side wraparound stays
 		// non-negative when widened to uint64.
 		uint64_t firstFrameNumber = asap ? 0 : (uint64_t)(uint32_t)start_frame;
+		sigset_t signals = box_usbhost_block_signals();
 		BOOL ok = [pipe sendIORequestWithData:payload
 		                      transactionList:transactions
 		                 transactionListCount:packet_count
 		                     firstFrameNumber:firstFrameNumber
 		                              options:IOUSBHostIsochronousTransferOptionsNone
 		                                error:&error];
+		box_usbhost_restore_signals(signals);
 		size_t actual = 0;
 		for (size_t i = 0; i < packet_count; i++) {
 			packets[i].actual_length = (int32_t)transactions[i].completeCount;
